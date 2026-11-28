@@ -14,6 +14,57 @@ public sealed class IconPackUpdateTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task Official_icon_updates_use_CNB_if_the_GitHub_feed_or_package_is_unreachable(bool feedUnavailable)
+    {
+        const string cnb = "https://cnb.cool/nikkisync/icon-packs/-/releases/download/icons-update/";
+        const string gitHubPackage = "https://github.com/ToStardust/NikkiSync/releases/download/icons-update/r2-r3.zip";
+        string root = Path.Combine(Path.GetTempPath(), "icon-mirror-test-" + Guid.NewGuid().ToString("N"));
+        string active = Path.Combine(root, "clothing-icons");
+        Directory.CreateDirectory(active);
+        try
+        {
+            byte[] image = [82,73,70,70,18,0,0,0,87,69,66,80,86,80,56,76,5,0,0,0,47,0,0,0,0,0];
+            byte[] baseline = Encoding.UTF8.GetBytes("{\"version\":\"r2\",\"entries\":[]}");
+            byte[] target = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                schemaVersion = 2, imageFormat = "webp", version = "r3", source = "test",
+                entries = new[] { new { id = "456", file = "icons/456.webp", sha256 = Hash(image), sizeBytes = image.Length, width = 1, height = 1 } }
+            });
+            File.WriteAllBytes(Path.Combine(active, "manifest.json"), baseline);
+            byte[] package = Delta(baseline, target, "r2", "r3", "icons/456.webp", image);
+            byte[] feedBytes = JsonSerializer.SerializeToUtf8Bytes(new IconUpdateFeed(1, "NikkiSync.Icons",
+                Hash(baseline), Hash(target), gitHubPackage, Hash(package), package.Length));
+            using var key = RSA.Create(2048);
+            byte[] signature = key.SignData(feedBytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            var requests = new List<string>();
+            var updater = new IconPackUpdater(root, key.ExportSubjectPublicKeyInfoPem(), (url, _, _) =>
+            {
+                requests.Add(url);
+                if (feedUnavailable && url == DesktopRelease.DefaultIconCatalogUrl)
+                    throw new HttpRequestException("Line unavailable");
+                return Task.FromResult(url switch
+                {
+                    DesktopRelease.DefaultIconCatalogUrl or cnb + "MomoCamera-Icons-catalog.json" => feedBytes,
+                    DesktopRelease.DefaultIconCatalogUrl + ".sig" or cnb + "MomoCamera-Icons-catalog.json.sig" => signature,
+                    gitHubPackage => package[..16],
+                    cnb + "r2-r3.zip" => package,
+                    _ => throw new InvalidOperationException("Unexpected resource URL.")
+                });
+            });
+            Assert.True(await updater.CheckAndStageAsync(DesktopRelease.DefaultIconCatalogUrl, CancellationToken.None));
+            Assert.Equal(DesktopRelease.DefaultIconCatalogUrl, requests[0]);
+            Assert.Equal(feedUnavailable, requests.Contains(cnb + "MomoCamera-Icons-catalog.json.sig"));
+            Assert.Equal(cnb + "r2-r3.zip", requests.Last());
+            Assert.Equal(baseline, File.ReadAllBytes(Path.Combine(active, "manifest.json")));
+            Assert.True(updater.ActivatePrepared());
+            Assert.Equal(target, File.ReadAllBytes(Path.Combine(active, "manifest.json")));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task Signed_catalog_stages_every_missing_delta_and_activates_latest_snapshot(bool startAtR3)
     {
         string root = Path.Combine(Path.GetTempPath(), "icon-catalog-test-" + Guid.NewGuid().ToString("N"));

@@ -184,7 +184,10 @@ const websocket = text('app/src/main/java/app/nikkisync/mobile/net/RealtimeWebSo
 expect(websocket.includes('/ws/v1'), 'WebSocket v1 route is missing')
 
 const saver = text('app/src/main/java/app/nikkisync/mobile/media/OriginalSaver.java')
-expect(saver.includes('X-NikkiSync-SHA256'), 'original download hash verification is missing')
+const photoTransfer = text('app/src/main/java/app/nikkisync/mobile/media/PhotoTransfer.java')
+expect(saver.includes('PhotoTransfer.download(request, spec,') &&
+  photoTransfer.includes('X-NikkiSync-SHA256') &&
+  photoTransfer.includes('expectedHash.equalsIgnoreCase(actualHash)'), 'original download hash verification is missing')
 expect(saver.includes('MediaStore.Images'), 'MediaStore original export is missing')
 expect(saver.includes('IS_PENDING'), 'atomic MediaStore write is missing')
 expect(saver.includes('rotationDegrees'), 'ordinary-photo export must accept the selected rotation')

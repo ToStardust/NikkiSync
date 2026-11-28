@@ -30,6 +30,8 @@ public final class LivePhotoPlayback implements AutoCloseable {
     private final Runnable updatePosition=new Runnable(){public void run(){if(closed)return;if(engine!=null&&seek!=null&&!seeking){long total=engine.duration();seek.setEnabled(total>0);if(total>0)seek.setProgress((int)Math.min(1000,Math.max(0,engine.position()*1000.0/total)));}handler.postDelayed(this,500);}};
     private Engine engine;private MotionPreviewLoader.Video video;private MotionPreviewLoader.Request request;
     private boolean eligible,foreground=true,closed,firstFrame,failed,loading,wantsPlay=true,muted=true;private int generation;
+    private boolean suspendedForExport;
+    private long resumePosition;
     private Lifecycle lifecycle;private LifecycleEventObserver observer;
 
     public LivePhotoPlayback(Context context,MotionPreviewLoader.Source source){this(context,source,MediaEngine::new);}
@@ -70,8 +72,17 @@ public final class LivePhotoPlayback implements AutoCloseable {
     public LinearLayout controls(){return controls;}
     public void setEligible(boolean value){eligible=value;if(value)start();update();}
     void setForeground(boolean value){if(closed||foreground==value)return;foreground=value;if(!value)release();else start();update();}
+    void setSuspendedForExport(boolean value){
+        if(closed||suspendedForExport==value)return;
+        suspendedForExport=value;
+        if(value){
+            if(seek!=null&&engine!=null)resumePosition=engine.position();
+            release();
+        }else start();
+        update();
+    }
     private void start(){
-        if(closed||!foreground||!eligible||loading||engine!=null||failed)return;
+        if(closed||!foreground||!eligible||suspendedForExport||loading||engine!=null||failed)return;
         loading=true;int ticket=++generation;update();
         request=source.load(new MotionPreviewLoader.Callback(){
             @Override public void ready(MotionPreviewLoader.Video result){
@@ -81,14 +92,16 @@ public final class LivePhotoPlayback implements AutoCloseable {
                         public void firstFrame(){if(!closed&&ticket==generation){firstFrame=true;update();}}
                         public void failed(){if(!closed&&ticket==generation){release();failed=true;update();}}
                     });
-                    engine=created;surface.addView(created.view(),new FrameLayout.LayoutParams(-1,-1));update();
+                    engine=created;
+                    if(resumePosition>0){created.seek(resumePosition);resumePosition=0;}
+                    surface.addView(created.view(),new FrameLayout.LayoutParams(-1,-1));update();
                 }catch(RuntimeException error){release();failed=true;update();}
             }
             @Override public void failed(){if(!closed&&ticket==generation){loading=false;failed=true;update();}}
         });
     }
     private void update(){
-        boolean active=!closed&&foreground&&eligible;
+        boolean active=!closed&&foreground&&eligible&&!suspendedForExport;
         surface.setAlpha(active&&firstFrame&&!failed?1f:0f);
         if(engine!=null){engine.muted(muted);engine.playing(active&&wantsPlay&&!failed);}
         play.setEnabled(!closed&&!loading);play.setText(failed?label+" · 重试":loading?label+" · 正在读取":label+" · "+(wantsPlay?"暂停":"播放"));

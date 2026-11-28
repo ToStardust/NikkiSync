@@ -8,6 +8,11 @@ Assert-True ((Get-AdapterKind 'vEthernet (Default Switch)' 'Hyper-V Virtual Ethe
 Assert-True ((Get-AdapterKind 'custom' 'Intel wireless' 'Wireless80211') -eq 'Wi-Fi') 'Identify Wi-Fi by interface type'
 $valid = ConvertTo-SafeStatus '{"service":"ready","host":"10.1.4.35","port":28080,"token":"never-export"}'
 Assert-True ($valid.Host -eq '10.1.4.35' -and $valid.Port -eq 28080) 'Read advertised host from real desktop status'
+Assert-True ((ConvertTo-SafeStatus '{"service":"ready","host":"10.1.4.35","port":28080,"miniProgramPort":28081}').MiniProgramPort -eq 28081) 'Use the published fixed Mini Program port'
+$shared = ConvertTo-SafeStatus '{"service":"ready","host":"10.1.4.35","port":28080,"miniProgramPort":28080,"miniProgramTcpConnections":3,"key":"never-export"}'
+Assert-True ($shared.MiniProgramPort -eq 28080 -and $shared.MiniProgramTcpConnections -eq 3) 'Use the shared port and retain only numeric WeChat counters'
+$sharedReport=(Format-WeChatListenerReport @{State='SharedPort';Port=$shared.Port;TcpConnections=$shared.MiniProgramTcpConnections}) -join " "
+Assert-True ($sharedReport -match 'Shared App listener: TCP 28080' -and $sharedReport -match 'routed since the last QR: 3' -and $sharedReport -notmatch 'never-export') 'Report the shared listener without configuration or connection keys'
 Assert-True ($null -eq (ConvertTo-SafeStatus '{"service":"ready","host":"https://remote.example/?token=secret","port":28080}')) 'Do not follow a supplied URL'
 $snapshot = @{
     Timestamp='fixture'; System='fixture'; Versions=@('1.0.10'); Status=$valid
@@ -35,8 +40,29 @@ Assert-True ($publicCounts.ApplicationAllow -eq 0 -and $publicCounts.Application
 Assert-True ($publicCounts.PortAllow -eq 1 -and $publicCounts.OtherBackendAllow -eq 1) 'Distinguish port-wide rules and obsolete backend paths'
 $privateCounts = Get-RelatedRuleCounts $rules @($program) 28080 2
 Assert-True ($privateCounts.ApplicationAllow -eq 1 -and $privateCounts.ApplicationBlock -eq 0) 'Evaluate each profile separately'
-$owners = @(ConvertFrom-ListenerRows @(' TCP 0.0.0.0:28080 0.0.0.0:0 LISTENING 1234',' TCP [::]:28080 [::]:0 LISTENING 1234',' TCP 10.1.4.35:28080 10.1.4.1:9999 ESTABLISHED 5678',' TCP 0.0.0.0:443 0.0.0.0:0 LISTENING 9999') 28080)
+$listeners = @(ConvertFrom-TcpListenerRows @(
+    ' TCP 127.0.0.1:28950 0.0.0.0:0 LISTENING 1234',
+    ' TCP 0.0.0.0:28080 0.0.0.0:0 LISTENING 1234',
+    ' TCP [::]:28080 [::]:0 LISTENING 1234',
+    ' TCP 10.1.4.35:28080 10.1.4.1:9999 ESTABLISHED 5678',
+    ' TCP 10.1.4.35:54022 0.0.0.0:0 LISTENING 1234',
+    ' TCP 127.0.0.1:54023 0.0.0.0:0 LISTENING 1234',
+    ' TCP 0.0.0.0:443 0.0.0.0:0 LISTENING 9999'
+))
+$owners = @($listeners | Where-Object Port -eq 28080 | Select-Object -ExpandProperty Owner -Unique)
 Assert-True ($owners.Count -eq 1 -and $owners[0] -eq 1234) 'Associate only listening socket owners, deduplicating IPv4/IPv6'
+$mini = Get-WeChatListenerCandidates $listeners 28080 28950 '10.1.4.35'
+Assert-True ($mini.State -eq 'PossibleListeners' -and $mini.Listeners.Count -eq 1 -and $mini.Listeners[0].Port -eq 54022) 'Find the separate LAN listener of the sync and dashboard process, excluding other programs and loopback ports'
+Assert-True ((Get-WeChatListenerCandidates $listeners 28080 28950 '10.1.4.35' 28081).State -eq 'NoListener') 'When a fixed Mini Program port is advertised, do not report a different socket as its listener'
+Assert-True ((Get-WeChatListenerCandidates $listeners 28080 28951 '10.1.4.35').State -eq 'BackendUnknown') 'Missing dashboard owner must not identify an unrelated listener'
+$miniCounts = Get-RelatedRuleCounts $rules @($program) 54022 2
+Assert-True ($miniCounts.ApplicationAllow -eq 0 -and $privateCounts.ApplicationAllow -eq 1) 'An App-only port rule does not match the Mini Program port'
+$snapshot.WeChat = @{State=$mini.State;Ports=@(@{Port=54022;Addresses=@('10.1.4.35');Firewall=@{
+    Available=$true;OwnerKnown=$true;Profiles=@(@{Kind='Private';Enabled=$true;BlockAll=$false;DefaultInbound='Block';RulesAvailable=$true;Counts=$miniCounts});ProgramPaths=@($program)
+}})}
+$miniReport = Format-ConnectionReport $snapshot
+Assert-True ($miniReport.Contains('Candidate listener: 10.1.4.35:54022') -and $miniReport.Contains('default-inbound=Block; app allow=0; app block=0')) 'Show Mini Program port and its own rule counts'
+Assert-True (-not $miniReport.Contains($program)) 'Do not export the listener program path'
 $snapshot.Firewall = @{ Available=$true; OwnerKnown=$true; Profiles=@(@{Kind='Public';Enabled=$true;BlockAll=$false;DefaultInbound='Block';RulesAvailable=$true;Counts=$publicCounts;ApplicationName=$program;Name='secret-network'}) }
 $report = Format-ConnectionReport $snapshot
 Assert-True ($report.Contains('Public: enabled=yes; block-all=no; default-inbound=Block') -and $report.Contains('application allow=0; block=1')) 'Report actionable firewall evidence'

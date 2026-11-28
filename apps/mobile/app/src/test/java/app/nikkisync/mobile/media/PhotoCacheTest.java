@@ -21,6 +21,104 @@ import static org.junit.Assert.*;
 @RunWith(RobolectricTestRunner.class) @Config(sdk=35)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class PhotoCacheTest {
+    @Test public void aReadInterruptedAfterReceivingPixelsRetriesTheVisibleThumbnail() throws Exception {
+        var context=RuntimeEnvironment.getApplication();
+        byte[] bytes=jpeg(40,30);
+        AtomicInteger requests=new AtomicInteger();
+        ImageLoader loader=new ImageLoader(context,(client,photo,id)->{
+            if(requests.incrementAndGet()!=1)return connection(bytes);
+            return connection(new FilterInputStream(new ByteArrayInputStream(bytes)){
+                boolean readFirstBytes;
+                @Override public int read(byte[] buffer,int offset,int length) throws IOException{
+                    if(readFirstBytes)throw new java.net.ProtocolException("unexpected end of stream");
+                    readFirstBytes=true;
+                    return super.read(buffer,offset,Math.min(length,32));
+                }
+            },bytes.length,200);
+        });
+        try{
+            var photo=asset("resume-interrupted-thumbnail",1,hash(bytes));
+            var view=new ImageView(context);
+            loader.load(new NikkiSyncClient(PC,null),photo,view);
+            await(()->view.getDrawable()!=null);
+            assertTrue(loader.photos.thumbnail(PC,photo).isFile());
+            assertEquals(2,requests.get());
+        }finally{loader.shutdown();}
+    }
+
+    @Test public void aShortLegacyResponseIsRetriedEvenWhenThePartialJpegCanDecode() throws Exception {
+        var context=RuntimeEnvironment.getApplication();
+        byte[] bytes=jpeg(40,30);
+        AtomicInteger requests=new AtomicInteger();
+        ImageLoader loader=new ImageLoader(context,(client,photo,id)->{
+            boolean first=requests.incrementAndGet()==1;
+            return connection(new ByteArrayInputStream(bytes),bytes.length+(first?10:0),200);
+        });
+        try{
+            var view=new ImageView(context);
+            loader.load(new NikkiSyncClient(PC,null),asset("short-legacy",1,""),view);
+            await(()->view.getDrawable()!=null);
+            assertEquals(2,requests.get());
+        }finally{loader.shutdown();}
+    }
+
+    @Test public void anOpenPreviewFinishesItsRangeAfterTheConnectionIndicatorDrops() throws Exception {
+        var context = RuntimeEnvironment.getApplication();
+        byte[] bytes = jpeg(120, 84);
+        String digest = hash(bytes);
+        int cutoff = bytes.length / 2;
+        List<String> ranges = Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger requests = new AtomicInteger();
+        ImageLoader[] loader = {null};
+        loader[0] = new ImageLoader(context, (client, photo, id) -> {
+            assertEquals("original", id);
+            if (requests.incrementAndGet() == 1) {
+                InputStream prefix = new FilterInputStream(new ByteArrayInputStream(bytes, 0, cutoff)) {
+                    @Override public int read(byte[] buffer, int offset, int size) throws IOException {
+                        int result = super.read(buffer, offset, size);
+                        if (result < 0) loader[0].setNetworkAvailable(false);
+                        return result;
+                    }
+                };
+                return connection(prefix, bytes.length, 200,
+                        Map.of("Accept-Ranges", "bytes", "X-NikkiSync-SHA256", digest), ranges);
+            }
+            return connection(new ByteArrayInputStream(bytes, cutoff, bytes.length - cutoff), bytes.length - cutoff,
+                    206, Map.of("Content-Range", "bytes " + cutoff + "-" + (bytes.length - 1) + "/" + bytes.length,
+                            "X-NikkiSync-SHA256", digest), ranges);
+        });
+        try {
+            var photo = asset("resume-visible-preview", 1, digest);
+            var view = new ImageView(context);
+            loader[0].loadPreview(new NikkiSyncClient(PC, null), photo, view);
+            await(() -> view.getDrawable() != null);
+            assertEquals(2, requests.get());
+            assertEquals(List.of("bytes=" + cutoff + "-"), ranges);
+            assertTrue(loader[0].photos.preview(PC, photo).isFile());
+        } finally {
+            loader[0].shutdown();
+        }
+    }
+
+    @Test public void unavailableFullPreviewFallsBackToItsOwnThumbnailWithoutHidingIt() throws Exception {
+        var context=RuntimeEnvironment.getApplication();
+        byte[] bytes=jpeg(40,30);
+        List<String> requests=Collections.synchronizedList(new ArrayList<>());
+        ImageLoader loader=new ImageLoader(context,(client,photo,id)->{
+            requests.add(id);
+            return id.equals("original")?connection(new ByteArrayInputStream(new byte[0]),0,404):connection(bytes);
+        });
+        try{
+            var photo=asset("missing-full-preview",1,hash(bytes));
+            var view=new ImageView(context);
+            loader.loadPreview(new NikkiSyncClient(PC,null),photo,view);
+            await(()->view.getDrawable()!=null);
+            assertEquals(List.of("original","preview"),requests);
+            assertTrue(loader.photos.thumbnail(PC,photo).isFile());
+            assertFalse(loader.photos.preview(PC,photo).isFile());
+        }finally{loader.shutdown();}
+    }
+
     @Test public void excludedAccountPendingPreviewStillOpensWhileThePhoneIsOnline()throws Exception{
         var context=RuntimeEnvironment.getApplication();AtomicInteger requests=new AtomicInteger();ImageLoader loader=new ImageLoader(context,(client,photo,id)->{requests.incrementAndGet();throw new IOException("excluded network request");});File file=source(jpeg(40,30));
         try{var photo=asset("excluded-pending",1,"a".repeat(64));loader.photos.storeThumbnail(PC,photo,file,true);loader.pinForOrganizer(PC,photo);loader.reconcileLibraryIds(PC,List.of(photo.assetId()),List.of());
@@ -138,8 +236,18 @@ public class PhotoCacheTest {
     static String hash(byte[] bytes)throws Exception{return java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));}
     static File source(byte[] bytes)throws Exception{File f=File.createTempFile("photo-source-",".jpg",RuntimeEnvironment.getApplication().getCacheDir());try(var out=new FileOutputStream(f)){out.write(bytes);}return f;}
     static HttpsURLConnection connection(byte[] bytes)throws Exception {
+        return connection(new ByteArrayInputStream(bytes),bytes.length,200);
+    }
+    private static HttpsURLConnection connection(InputStream body,long length,int status)throws Exception {
+        return connection(body, length, status, Map.of(), new ArrayList<>());
+    }
+    private static HttpsURLConnection connection(InputStream body, long length, int status,
+                                                  Map<String, String> headers, List<String> ranges) throws Exception {
         return new HttpsURLConnection(new URL("https://invalid.local/photo")){
-            public int getResponseCode(){return 200;} public InputStream getInputStream(){return new ByteArrayInputStream(bytes);}
+            public int getResponseCode(){return status;} public InputStream getInputStream(){return body;}
+            public long getContentLengthLong(){return length;}
+            public String getHeaderField(String name) { return headers.get(name); }
+            public void setRequestProperty(String name, String value) { if ("Range".equals(name)) ranges.add(value); }
             public void disconnect(){} public void connect(){} public boolean usingProxy(){return false;}
             public String getCipherSuite(){return "test";} public java.security.cert.Certificate[] getLocalCertificates(){return null;}
             public java.security.cert.Certificate[] getServerCertificates(){return null;}

@@ -1,32 +1,56 @@
 import { randomBytes } from 'node:crypto'
 import net from 'node:net'
 import { spawn } from 'node:child_process'
+import type { SharedLanListener } from '../server/SharedLanListener.js'
 import { createGalleryServer, releaseProtocolRuntime, type GalleryConfig, type GalleryEvents, type GallerySource } from './GalleryRuntime.mjs'
 
 type Listener = { port: number; stop(): Promise<void> }
+const MINI_PROGRAM_PORT = 28081
+
+export function miniProgramPortForSyncPort(syncPort: number): number {
+  // The App's configured port always has priority.
+  return syncPort === MINI_PROGRAM_PORT ? 28082 : MINI_PROGRAM_PORT
+}
+
+export class MiniProgramPortUnavailable extends Error {
+  constructor(readonly port: number) { super('微信小程序连接端口暂不可用') }
+}
+
 export interface WeChatGalleryStatus { state: 'idle'|'starting'|'waiting'|'connected'|'disconnected'|'closed'|'expired'|'error'; photoCount: number; originalsSent: number; expiresAt?: string }
 export interface WeChatGalleryConfig {
   host: string | (() => string)
   hosts?(): string[]
+  port?: number
   snapshot(): Promise<GallerySource>
   qrSvg(payload: string): Promise<string>
   listen?(config: GalleryConfig, source: GallerySource, events: GalleryEvents): Promise<Listener>
   ttlMs?: number
+  sharedLan?: SharedLanListener
   reservePort?(): Promise<number>
   onWorkSettled?(): void
 }
-async function listen(config: GalleryConfig, source: GallerySource, events: GalleryEvents): Promise<Listener> {
+async function listen(config: GalleryConfig, source: GallerySource, events: GalleryEvents, sharedLan?: SharedLanListener): Promise<Listener> {
   const service = createGalleryServer(config, source, {events,allowLivePackaging:false})
   try {
-    await new Promise<void>((resolve,reject)=>{service.server.once('error',reject);service.server.listen(config.port,config.hosts && config.hosts.length>1 ? '0.0.0.0' : config.host,resolve)})
+    const host = sharedLan ? '127.0.0.1' : config.hosts && config.hosts.length > 1 ? '0.0.0.0' : config.host
+    await new Promise<void>((resolve,reject)=>{service.server.once('error',reject);service.server.listen(sharedLan ? 0 : config.port,host,resolve)})
+    const bound = (service.server.address() as net.AddressInfo).port
+    const detach = sharedLan?.attachMiniProgram(bound, config.hosts ?? [config.host])
+    if (detach) service.server.once('close', detach)
     // Lifetime errors close the session, never become an unhandled process exception.
     service.server.on('error',()=>{events.disconnected();void service.stop()})
-    return {port:(service.server.address() as net.AddressInfo).port,stop:service.stop}
-  } catch {await service.stop();throw new Error('微信照片连接未能开启')}
+    return {port: sharedLan ? config.port : bound, stop: () => { detach?.(); return service.stop() }}
+  } catch (error) {
+    await service.stop()
+    const code = (error as NodeJS.ErrnoException)?.code
+    if (code === 'EADDRINUSE' || code === 'EACCES') throw new MiniProgramPortUnavailable(config.port)
+    throw new Error('微信照片连接未能开启')
+  }
 }
 export class WeChatGalleryService {
   private current: WeChatGalleryStatus = {state:'idle',photoCount:0,originalsSent:0}
   private listener: Listener | undefined
+  private closing: Promise<void> | undefined
   private timer: ReturnType<typeof setTimeout> | undefined
   private generation = 0
   private queue: Promise<unknown> = Promise.resolve()
@@ -41,9 +65,14 @@ export class WeChatGalleryService {
   private async release(): Promise<void> {
     clearTimeout(this.timer);this.timer=undefined
     const old=this.listener;this.listener=undefined
-    await old?.stop()
-    releaseProtocolRuntime()
-    this.config.onWorkSettled?.()
+    if (old) this.closing = old.stop()
+    const closing = this.closing
+    try { await closing }
+    finally {
+      if (this.closing === closing) this.closing = undefined
+      releaseProtocolRuntime()
+      this.config.onWorkSettled?.()
+    }
   }
   private scheduleExpiry(generation: number, expiresAt: string): void {
     clearTimeout(this.timer)
@@ -51,7 +80,7 @@ export class WeChatGalleryService {
       if (generation !== this.generation) return
       ++this.generation
       this.current.state = 'expired'
-      void this.release()
+      void this.release().catch(() => {})
     }, Math.max(1, Date.parse(expiresAt)-Date.now()))
     this.timer.unref()
   }
@@ -67,12 +96,8 @@ export class WeChatGalleryService {
       if (!net.isIPv4(host)||! /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) throw new Error('请连接局域网后重试')
       const hosts=[...new Set([host,...(this.config.hosts?.()??[]).filter(value=>net.isIPv4(value)&&/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(value))])].slice(0,8)
       const source=await this.config.snapshot();guard()
-      const port=await (this.config.reservePort??(async()=>{
-        const reserve=net.createServer()
-        await new Promise<void>((resolve,reject)=>{reserve.once('error',reject);reserve.listen(0,host,resolve)})
-        const value=(reserve.address() as net.AddressInfo).port
-        await new Promise<void>(resolve=>reserve.close(()=>resolve()));return value
-      }))();guard()
+      const port=this.config.port ?? (await this.config.reservePort?.()) ?? MINI_PROGRAM_PORT
+      guard()
       const expiresAt=new Date(Date.now()+(this.config.ttlMs??600000)).toISOString()
       const payload:GalleryConfig={type:'NikkiSyncLocalGalleryLive',version:1,resume:1,...(source.deletion?{deletion:1 as const}:{}),host,...(hosts.length>1?{hosts}:{}),port,key:randomBytes(32).toString('hex'),sessionId:randomBytes(16).toString('hex'),expiresAt}
       this.current={state:'waiting',photoCount:source.count,originalsSent:0,expiresAt}
@@ -88,7 +113,10 @@ export class WeChatGalleryService {
           if(this.listener)this.scheduleExpiry(generation,nextExpiry)
         }
       }
-      listener=await (this.config.listen??listen)(payload,source,events);guard()
+      listener=this.config.listen
+        ? await this.config.listen(payload,source,events)
+        : await listen(payload,source,events,this.config.sharedLan)
+      guard()
       const svg=await this.config.qrSvg(JSON.stringify(payload));payload.key='';guard()
       this.listener=listener;listener=undefined
       this.scheduleExpiry(generation,this.current.expiresAt??expiresAt)

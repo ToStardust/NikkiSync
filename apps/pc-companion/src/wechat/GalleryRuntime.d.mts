@@ -21,6 +21,7 @@ export interface GallerySource {
   list(offset:number,limit?:number): {total:number;offset:number;items:{id:string;date:string;live?:boolean}[];next:number|null};
   metadata(id:string): {availability:'available'|'partial'|'unavailable';rows:{label:string;value:string}[]};
   preview(id:string): Promise<Uint8Array>;
+  warmPreviews?(keepGoing:()=>boolean): Promise<void>;
   original(id:string): Promise<{image:Uint8Array;mime:string}>;
   browse(offset:number,query:Record<string,unknown>,limit?:number): unknown;
   export(id:string,options:{exif:boolean;rotation:number}):Promise<{image:Uint8Array;mime:string;exifApplied:boolean;rotation:number}>;
@@ -46,6 +47,9 @@ export function createIndexedPreviewSource(database: DatabaseManager, roots: str
 }): Promise<GallerySource>;
 export function exportLive(jpeg:Uint8Array,video:Uint8Array,options:{exif:boolean;metadata:unknown;presentationUs?:number;ffmpeg?:string;ffprobe?:string}):Promise<{image:Uint8Array;mime:'application/x-livp'}>;
 export function exportJpeg(bytes:Uint8Array,metadata:unknown,options:{exif:boolean;rotation:number;cameraName?:string|undefined},maxBytes?:number):Buffer;
+export const MAX_MOTION: number;
+export function rotateMotionVideoForApp(bytes: Uint8Array, rotation: number, ffmpeg: string, cover?: Uint8Array):
+  Promise<{ video: Buffer; coverFrameIndex?: number }>;
 export function gameVersionEnglishName(version:unknown):string|undefined;
 export function setRemoteGameVersionNames(names:Record<string,string>):void;
 export function rotatePng(bytes:Uint8Array,rotation:number,script?:string):Promise<Uint8Array>;

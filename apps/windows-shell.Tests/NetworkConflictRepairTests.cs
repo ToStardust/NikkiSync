@@ -36,6 +36,44 @@ public class NetworkConflictRepairTests
         Assert.Equal(1,NetworkConflictRepair.Repair(rules,journal,Plan,4));Assert.Equal(original with{Enabled=false},rules.Values.Single());
         Assert.Equal(1,NetworkConflictRepair.Restore(rules,journal,Plan));Assert.Equal(original,rules.Values.Single());
     }
+
+    [Fact]
+    public void CombinedRepairKeepsLegacyUndoAndSkipsMiniBlocksThatAlsoCoverOtherPorts()
+    {
+        var app = Block("app") with { LocalPorts = "28080" };
+        var mini = Block("mini") with { LocalPorts = "28081" };
+        var shared = Block("shared", 7);
+        var broadMini = Block("broad") with { LocalPorts = "28081,443" };
+        var unrelated = Block("other service") with { Program = @"C:\other\service.exe", LocalPorts = "28081" };
+        var original = new[] { app, mini, shared, broadMini, unrelated };
+        var rules = new Rules(original);
+        var journal = new Journal();
+
+        Assert.Equal(new ConflictSummary(4, 3), NetworkConflictRepair.Inspect(rules.Read(), Plan, 4, true));
+        Assert.Equal(2, NetworkConflictRepair.Repair(rules, journal, Plan, 4)); // Existing App-only journal.
+        Assert.Equal(1, NetworkConflictRepair.Repair(rules, journal, Plan, 4, true));
+        Assert.Equal(3, journal.Value.Count);
+        Assert.Equal(new ConflictSummary(1, 0), NetworkConflictRepair.Inspect(rules.Read(), Plan, 4, true));
+        Assert.Equal(broadMini, rules.Values[3]);
+        Assert.Equal(unrelated, rules.Values[4]);
+        Assert.Equal(0, NetworkConflictRepair.Repair(rules, journal, Plan, 4, true));
+        Assert.Equal(3, NetworkConflictRepair.Restore(rules, journal, Plan, true));
+        Assert.Equal(original, rules.Values);
+        Assert.Empty(journal.Value);
+    }
+
+    [Fact]
+    public void CombinedRepairRollsBackBothTargetsWhenTheSecondWriteFails()
+    {
+        var app = Block("app") with { LocalPorts = "28080" };
+        var mini = Block("mini") with { LocalPorts = "28081" };
+        var rules = new Rules(app, mini) { FailAt = 2 };
+        var journal = new Journal();
+
+        Assert.Throws<IOException>(() => NetworkConflictRepair.Repair(rules, journal, Plan, 4, true));
+        Assert.Equal(new[] { app, mini }, rules.Values);
+        Assert.Empty(journal.Value);
+    }
     [Fact] public void WindowsAllProfilesSentinelPreservesDomainAndCanBeRestoredExactly()
     {
         var original=Block(profiles:int.MaxValue);var rules=new Rules(original);var journal=new Journal();
@@ -126,6 +164,18 @@ public class NetworkConflictRepairTests
             Assert.Equal(expected,WindowsNetworkConflict.ProfileForHost(host));
             var inspected=WindowsNetworkConflict.Inspect(Plan,host);Assert.Equal(expected,inspected.Profile);
         }
+    }
+    [Theory]
+    [InlineData("Public\r\n",4)] [InlineData("Private\nPrivate\n",2)]
+    [InlineData("DomainAuthenticated",0)] [InlineData("Public\nDomainAuthenticated",0)]
+    [InlineData("Public\nPrivate",0)] [InlineData("",0)] [InlineData("Public\nUnknown",0)]
+    public void NetworkProfileFallbackFailsClosedOnAmbiguousOrManagedNetworks(string output,int expected)
+        =>Assert.Equal(expected,WindowsNetworkConflict.ParseInterfaceCategories(output));
+    [Fact] public void ActualWindowsFallbackMatchesSelectedInterfaceWhenRequested()
+    {
+        if(Environment.GetEnvironmentVariable("MOMO_NETWORK_PROFILE_INDEX") is not {Length:>0} index)return;
+        var method=typeof(WindowsNetworkConflict).GetMethod("ProfileFromWindows",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!;
+        Assert.Equal(int.Parse(Environment.GetEnvironmentVariable("MOMO_NETWORK_PROFILE_EXPECTED")!),method.Invoke(null,new object[]{int.Parse(index)}));
     }
     [Fact] public void OptInRealConflictRuleRoundTripOnlyChangesItsOwnFixtureAndEncryptedJournal()
     {

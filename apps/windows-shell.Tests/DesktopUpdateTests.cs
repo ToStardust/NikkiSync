@@ -19,6 +19,149 @@ public sealed class DesktopUpdateTests : IDisposable
     private byte[] Bytes(UpdateManifest manifest) => JsonSerializer.SerializeToUtf8Bytes(manifest);
     private byte[] Sign(byte[] bytes) => _key.SignData(bytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
     private UpdateVerifier Verifier() => new(_key.ExportSubjectPublicKeyInfoPem());
+    private const string CnbFeed = "https://cnb.cool/nikkisync/icon-packs/-/releases/download/windows-update/MomoCamera-Windows-update.json";
+    private const string GitHubArtifact = "https://github.com/ToStardust/NikkiSync/releases/download/windows-update-20261127/MomoCamera-PC.exe";
+    private const string CnbArtifact = "https://cnb.cool/nikkisync/icon-packs/-/releases/download/windows-update-20261127/MomoCamera-PC.exe";
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(" ")]
+    [InlineData(CnbFeed)]
+    [InlineData(DesktopRelease.DefaultManifestUrl)]
+    [InlineData("https://updates.example.org/windows.json")]
+    public async Task Saved_sources_use_the_automatic_order_or_keep_an_explicit_custom_source(string? configured)
+    {
+        string expected = configured == "https://updates.example.org/windows.json" ? configured : DesktopRelease.DefaultManifestUrl;
+        byte[] manifest = Bytes(Manifest());
+        var requested = new List<string>();
+        using var http = new UpdateHttp(new StubHandler(request =>
+        {
+            string url = request.RequestUri!.AbsoluteUri;
+            requested.Add(url);
+            return url switch
+            {
+                _ when url == expected => new(HttpStatusCode.OK) { Content = new ByteArrayContent(manifest) },
+                _ when url == expected + ".sig" => new(HttpStatusCode.OK) { Content = new ByteArrayContent(Sign(manifest)) },
+                _ => throw new InvalidOperationException("Unexpected configured update URL.")
+            };
+        }));
+
+        var update = await new DesktopUpdateSource(http, Verifier(), 1).CheckConfiguredAsync(configured, CancellationToken.None);
+
+        Assert.Equal(2, update!.Manifest.Build);
+        Assert.Equal([expected, expected + ".sig"], requested);
+    }
+
+    [Fact]
+    public async Task Default_check_uses_the_projects_public_signed_channel()
+    {
+        const string publicManifest = "https://raw.githubusercontent.com/ToStardust/NikkiSync/update-channel/windows/MomoCamera-Windows-update.json";
+        byte[] bytes = Bytes(Manifest());
+        byte[] signature = Sign(bytes);
+        using var http = new UpdateHttp(new StubHandler(request =>
+        {
+            byte[] response = request.RequestUri!.AbsoluteUri switch
+            {
+                publicManifest => bytes,
+                publicManifest + ".sig" => signature,
+                _ => throw new InvalidOperationException("Unexpected update channel."),
+            };
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(response) };
+        }));
+
+        var update = await new DesktopUpdateSource(http, Verifier(), 1)
+            .CheckAsync(DesktopRelease.DefaultManifestUrl, CancellationToken.None);
+
+        Assert.Equal(2, update!.Manifest.Build);
+    }
+
+    [Fact]
+    public async Task Default_check_fetches_an_intact_CNB_pair_when_GitHub_signature_is_unreachable()
+    {
+        byte[] cnb = Bytes(Manifest());
+        var requested = new List<string>();
+        using var http = new UpdateHttp(new StubHandler(request =>
+        {
+            string url = request.RequestUri!.AbsoluteUri;
+            requested.Add(url);
+            return url switch
+            {
+                DesktopRelease.DefaultManifestUrl => new(HttpStatusCode.OK) { Content = new ByteArrayContent(Bytes(Manifest(3))) },
+                DesktopRelease.DefaultManifestUrl + ".sig" => new(HttpStatusCode.Forbidden),
+                CnbFeed => new(HttpStatusCode.OK) { Content = new ByteArrayContent(cnb) },
+                CnbFeed + ".sig" => new(HttpStatusCode.OK) { Content = new ByteArrayContent(Sign(cnb)) },
+                _ => throw new InvalidOperationException("Unexpected update URL.")
+            };
+        }));
+
+        var update = await new DesktopUpdateSource(http, Verifier(), 1)
+            .CheckAsync(DesktopRelease.DefaultManifestUrl, CancellationToken.None);
+        Assert.Equal(2, update!.Manifest.Build);
+        Assert.Equal([DesktopRelease.DefaultManifestUrl, DesktopRelease.DefaultManifestUrl + ".sig", CnbFeed, CnbFeed + ".sig"], requested);
+    }
+
+    [Fact]
+    public async Task Invalid_GitHub_signature_does_not_redirect_to_CNB()
+    {
+        using var http = new UpdateHttp(new StubHandler(request =>
+        {
+            Assert.Equal("raw.githubusercontent.com", request.RequestUri!.Host);
+            return new(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(request.RequestUri.AbsolutePath.EndsWith(".sig") ? new byte[256] : Bytes(Manifest()))
+            };
+        }));
+        await Assert.ThrowsAsync<InvalidDataException>(() => new DesktopUpdateSource(http, Verifier(), 1)
+            .CheckAsync(DesktopRelease.DefaultManifestUrl, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task An_interrupted_GitHub_program_download_resumes_on_CNB_and_verifies_the_whole_file()
+    {
+        const int offset = 9;
+        var requested = new List<string>();
+        using var http = new UpdateHttp(new StubHandler(request =>
+        {
+            string url = request.RequestUri!.AbsoluteUri;
+            requested.Add(url);
+            if (url == GitHubArtifact)
+                return new(HttpStatusCode.OK) { Content = new StreamContent(new NonSeekableStream(Exe[..offset])) };
+            Assert.Equal(CnbArtifact, url);
+            Assert.Equal(offset, request.Headers.Range?.Ranges.Single().From);
+            var resumed = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(Exe[offset..]) };
+            resumed.Content.Headers.ContentRange = new ContentRangeHeaderValue(offset, Exe.Length - 1, Exe.Length);
+            return resumed;
+        }));
+        var manifest = Manifest() with { DownloadUrl = GitHubArtifact };
+        byte[] bytes = Bytes(manifest);
+        var downloader = new UpdateDownloader(http, _root);
+        var candidate = await downloader.DownloadAsync(new(manifest, bytes, Sign(bytes)), null, CancellationToken.None);
+
+        Assert.Equal(Exe, File.ReadAllBytes(candidate));
+        Assert.Equal([GitHubArtifact, CnbArtifact], requested);
+    }
+
+    [Fact]
+    public async Task Rejects_a_resume_response_with_a_mismatched_final_offset()
+    {
+        const int offset = 9;
+        Directory.CreateDirectory(_root);
+        var manifest = Manifest();
+        string partial = Path.Combine(_root, "partial-" + manifest.Sha256 + ".part");
+        await File.WriteAllBytesAsync(partial, Exe[..offset]);
+        using var http = new UpdateHttp(new StubHandler(request =>
+        {
+            Assert.Equal(offset, request.Headers.Range?.Ranges.Single().From);
+            var response = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(Exe[offset..]) };
+            response.Content.Headers.ContentRange = new ContentRangeHeaderValue(offset, Exe.Length - 2, Exe.Length);
+            return response;
+        }));
+        byte[] bytes = Bytes(manifest);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => new UpdateDownloader(http, _root)
+            .DownloadAsync(new(manifest, bytes, Sign(bytes)), null, CancellationToken.None));
+        Assert.Equal(Exe[..offset], File.ReadAllBytes(partial));
+    }
 
     [Fact]
     public void Requires_signed_bytes_app_identity_newer_build_and_https()
@@ -125,7 +268,7 @@ public sealed class DesktopUpdateTests : IDisposable
         }));
         var downloader = new UpdateDownloader(http, _root);
         var update = new VerifiedUpdate(manifest, bytes, Sign(bytes));
-        await Assert.ThrowsAsync<IOException>(() => downloader.DownloadAsync(update, null, CancellationToken.None));
+        await Assert.ThrowsAnyAsync<IOException>(() => downloader.DownloadAsync(update, null, CancellationToken.None));
         var partial = Path.Combine(_root, "partial-" + manifest.Sha256 + ".part");
         Assert.Equal(offset, new FileInfo(partial).Length);
         Assert.Empty(Directory.GetFiles(_root, "candidate.exe", SearchOption.AllDirectories));

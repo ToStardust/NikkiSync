@@ -23,7 +23,7 @@ import { loadLocalClothingIconPack, withLocalPhotoEffectIcons } from './metadata
 import { createDesktopControlServer } from './desktop/DesktopControlServer.js'
 import { DesktopStatusService } from './desktop/DesktopStatusService.js'
 import { chooseWritableDataDirectory, isWritableDataDirectory } from './desktop/AppDataDirectory.js'
-import { WeChatGalleryService, resizeForWeChat } from './wechat/WeChatGalleryService.js'
+import { miniProgramPortForSyncPort, WeChatGalleryService, resizeForWeChat } from './wechat/WeChatGalleryService.js'
 import {withWeChatDeletion} from './wechat/WeChatDeletion.js'
 import { createIndexedPreviewSource,rotatePng,exportLive } from './wechat/GalleryRuntime.mjs'
 import {withWeChatInspiration} from './wechat/WeChatInspiration.js'
@@ -32,6 +32,7 @@ import { startupFailureRecord } from './desktop/StartupFailure.js'
 import { GameVersionUpdateService } from './server/GameVersionUpdateService.js'
 import { setRemoteGameVersionReleases as setGalleryGameVersionReleases } from './wechat/GalleryRuntime.mjs'
 import { selectLanIpv4, listLanIpv4 } from './server/LanAddress.js'
+import { SharedLanListener } from './server/SharedLanListener.js'
 import type { ScannerProgress } from './scanner/types.js'
 import {ExtraScanDirectories,loadExtraScanDirectories,loadRetiredExtraDirectories} from './scanner/ExtraScanDirectories.js'
 import {scanDiagnosticSummary} from './scanner/ScanDiagnostics.js'
@@ -40,6 +41,7 @@ let startupPhase: Parameters<typeof startupFailureRecord>[1] = 'configuration'
 
 // Fixed at packaging time; both editions use the same database and Android protocol.
 declare const NIKKISYNC_APP_ONLY: boolean
+declare const NIKKISYNC_WECHAT_SHARED_PORT: boolean
 const wechatEnabled = typeof NIKKISYNC_APP_ONLY === 'undefined' || !NIKKISYNC_APP_ONLY
 
 const APP_NAME = 'NikkiSync PC'
@@ -144,6 +146,9 @@ async function main(): Promise<void> {
   markStartup('database-and-tls')
   const initialExtraDirectories=loadExtraScanDirectories(EXTRA_SCAN_DIRECTORIES_FILE)
   let scanDirectories:ExtraScanDirectories|undefined
+  const bundledFfmpeg = path.join(path.dirname(process.execPath), 'wechat', 'media', 'ffmpeg.exe')
+  const sharedLan = wechatEnabled && typeof NIKKISYNC_WECHAT_SHARED_PORT !== 'undefined' && NIKKISYNC_WECHAT_SHARED_PORT
+    ? new SharedLanListener() : undefined
   const runtime: PcCompanionRuntime = new PcCompanionRuntime({
     onStartupStage: markStartup,
     databaseFile: DATABASE_FILE,
@@ -196,6 +201,8 @@ async function main(): Promise<void> {
       mdns: process.env.NIKKISYNC_MDNS !== '0',
       connectionHosts: () => listLanIpv4(),
       name: APP_NAME,
+      ...(sharedLan ? { sharedLan } : {}),
+      ...(existsSync(bundledFfmpeg) ? { motionRotationFfmpeg: bundledFfmpeg } : {}),
       ...(metadataThumbnailCache ? { metadataThumbnailCache } : {}),
       ...(localClothingIcons ? { localClothingIcons } : {})
     }
@@ -223,7 +230,6 @@ async function main(): Promise<void> {
     try { writeFileSync(GAME_ROOT_CACHE_FILE, `${installRoot}\n`, 'utf8') } catch { /* best-effort startup cache */ }
   }
   const status = new DesktopStatusService(runtime.database)
-  const bundledFfmpeg = path.join(path.dirname(process.execPath), 'wechat', 'media', 'ffmpeg.exe')
   let galleryCacheSecret: string | undefined
   if (wechatEnabled) {
     const settings = new AppSettingsRepository(runtime.database)
@@ -231,7 +237,10 @@ async function main(): Promise<void> {
     galleryCacheSecret = typeof stored === 'string' && /^[a-f0-9]{64}$/.test(stored) ? stored : randomBytes(32).toString('hex')
     if (stored !== galleryCacheSecret) settings.set('wechat.galleryCacheSecret', galleryCacheSecret)
   }
-  const wechat = wechatEnabled ? new WeChatGalleryService({
+  const miniProgramPort = wechatEnabled ? (sharedLan ? started.server.port : miniProgramPortForSyncPort(started.server.port)) : undefined
+  const wechat = miniProgramPort !== undefined ? new WeChatGalleryService({
+    port: miniProgramPort,
+    ...(sharedLan ? { sharedLan } : {}),
     onWorkSettled: () => memoryMaintenance.schedule(),
     host: currentPairingHost,
     hosts: () => listLanIpv4(),
@@ -247,7 +256,7 @@ async function main(): Promise<void> {
           : resizeIcon(bytes)
       } : {}),
       ...(existsSync(bundledFfmpeg) ? { motionFfmpeg: bundledFfmpeg } : {}),
-      exportLive:(jpeg,video,options)=>exportLive(jpeg,video,{...options,...(process.versions.bun?{ffmpeg:path.join(path.dirname(process.execPath),'wechat','media','ffmpeg.exe'),ffprobe:path.join(path.dirname(process.execPath),'wechat','media','ffprobe.exe')}:{})}),
+      exportLive:(jpeg,video,options)=>exportLive(jpeg,video,{...options,...(process.versions.bun?{ffmpeg:bundledFfmpeg,ffprobe:path.join(path.dirname(process.execPath),'wechat','media','ffprobe.exe')}:{})}),
       rotatePng:(bytes,rotation)=>rotatePng(bytes,rotation,process.versions.bun?path.join(path.dirname(process.execPath),'wechat','rotate-png.ps1'):path.join(import.meta.dirname,'..','..','..','..','tools','wechat-gallery','rotate-png.ps1')),
       resize: bytes => resizeForWeChat(bytes, process.versions.bun
         ? path.join(path.dirname(process.execPath), 'wechat', 'resize-preview.ps1')
@@ -279,7 +288,9 @@ async function main(): Promise<void> {
       metadataDiagnosticRevision=undefined;writeMetadataStatus()
     }},
     legalDocuments:Object.fromEntries([['privacy','PRIVACY_POLICY.md'],['terms','USER_AGREEMENT.md'],['permissions','PERMISSIONS_DATA.md'],['services','SDK_SERVICES.md']].map(([name,file])=>[name,readFileSync(process.versions.bun?path.join(path.dirname(process.execPath),'legal',file!):path.join(import.meta.dirname,'..','..','..','..','docs','store-submission',file!),'utf8')])),
-    getStatus: () => status.getStatus({ host: currentPairingHost(), port: started.server.port }),
+    getStatus: () => status.getStatus({ host: currentPairingHost(), port: started.server.port,
+      ...(miniProgramPort === undefined ? {} : { miniProgramPort }),
+      ...(sharedLan ? { miniProgramTcpConnections: sharedLan.miniProgramTcpConnections } : {}) }),
     createPairingUri: () => runtime.createPairingUri(currentPairingHost(), undefined, listLanIpv4()),
     qrSvg,
     brandImage: readFileSync(process.versions.bun

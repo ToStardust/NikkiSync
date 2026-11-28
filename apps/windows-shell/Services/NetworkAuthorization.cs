@@ -19,6 +19,10 @@ public sealed record NetworkAuthorizationPlan(string Program, int Port, string R
     public string LocalPorts => Port.ToString(CultureInfo.InvariantCulture);
     public bool EdgeTraversal => false;
 
+    // Keep in sync with miniProgramPortForSyncPort in WeChatGalleryService.ts.
+    public static int MiniProgramPort(int appPort) => appPort == 28081 ? 28082 : 28081;
+    public NetworkAuthorizationPlan ForMiniProgram() => Create(Program, MiniProgramPort(Port));
+
     public static NetworkAuthorizationPlan Create(string program, int port)
     {
         if (!Path.IsPathFullyQualified(program) || program.StartsWith(@"\\") || port is < 1 or > 65535
@@ -42,6 +46,8 @@ public interface INetworkAuthorizationRules
 // isolated acceptance mode never elevate on startup. No shell scripts or web-supplied paths.
 public static class NetworkAuthorization
 {
+    internal const string IncludeMiniProgramArgument = "--include-mini-program";
+
     private sealed class RuleOperationException(int code,Exception inner):Exception("Network rule operation failed.",inner)
     { public int Code=>code; }
 
@@ -51,10 +57,11 @@ public static class NetworkAuthorization
         try { return new WindowsRules(policy).Find(plan); }
         finally { Release(policy); }
     }
-    public static ProcessStartInfo CreateElevationStartInfo(string executable, NetworkAuthorizationPlan plan, bool remove)
+    public static ProcessStartInfo CreateElevationStartInfo(string executable, NetworkAuthorizationPlan plan, bool remove, bool includeMiniProgram = false)
     {
         var info = new ProcessStartInfo(executable){UseShellExecute=true,Verb="runas",WorkingDirectory=Path.GetDirectoryName(executable)!};
         foreach(var argument in new[]{"--authorize-network",plan.Program,plan.LocalPorts,remove?"remove":"allow"}) info.ArgumentList.Add(argument);
+        if (includeMiniProgram) info.ArgumentList.Add(IncludeMiniProgramArgument);
         return info;
     }
 
@@ -80,7 +87,7 @@ public static class NetworkAuthorization
         catch { stream.Dispose();throw; }
     }
 
-    public static int RunHelper(string program,string portText,string operation)
+    public static int RunHelper(string program,string portText,string operation,bool includeMiniProgram = false)
     {
         if(operation is not ("allow" or "remove") || !int.TryParse(portText,NumberStyles.None,CultureInfo.InvariantCulture,out var port)) return 3;
         object? policy=null;
@@ -90,10 +97,11 @@ public static class NetworkAuthorization
             using var metadata=Assembly.GetExecutingAssembly().GetManifestResourceStream(RuntimePayload.ManifestResource)
                 ?? throw new InvalidDataException("An embedded portable package is required.");
             var manifest=JsonSerializer.Deserialize<PayloadManifest>(metadata) ?? throw new InvalidDataException();
+            RequireMiniProgramPayload(manifest, includeMiniProgram);
             var expected=manifest.Files.Single(file=>file.Path=="runtime/NikkiSync-PC-service.exe");
             using var verified=ValidateBackend(plan.Program,expected);
             policy=Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FwPolicy2")!);
-            return ApplyRules(new WindowsRules(policy!),plan,operation=="remove");
+            return ApplyConnectionRules(policy!, plan, includeMiniProgram, operation == "remove");
         }
         catch(InvalidDataException) { return 3; }
         catch(UnauthorizedAccessException) { return 5; }
@@ -101,6 +109,30 @@ public static class NetworkAuthorization
         catch(RuleOperationException error) { return error.InnerException?.HResult==unchecked((int)0x80070005)?5:error.Code; }
         catch { return 6; }
         finally { Release(policy); }
+    }
+
+    internal static void RequireMiniProgramPayload(PayloadManifest manifest, bool includeMiniProgram)
+    {
+        if (includeMiniProgram && !manifest.Files.Any(file => file.Path == "runtime/branding/wechat-mini-entry.png"))
+            throw new InvalidDataException("This build does not include the Mini Program.");
+    }
+
+    internal static int ApplyConnectionRules(object policy, NetworkAuthorizationPlan plan, bool includeMiniProgram, bool remove)
+    {
+        try { return ApplyConnectionRules(new WindowsRules(policy), plan, includeMiniProgram, remove); }
+        catch (RuleOperationException error)
+        {
+            return error.InnerException?.HResult == unchecked((int)0x80070005) ? 5 : error.Code;
+        }
+    }
+
+    public static int ApplyConnectionRules(INetworkAuthorizationRules rules, NetworkAuthorizationPlan plan, bool includeMiniProgram, bool remove)
+    {
+        var app = ApplyRules(rules, plan, remove);
+        if (!includeMiniProgram || !remove && app is not (0 or 8)) return app;
+        var mini = ApplyRules(rules, plan.ForMiniProgram(), remove);
+        if (remove && app != 9) return app;
+        return !remove && mini == 8 && app == 0 ? 0 : mini;
     }
 
     public static int ApplyRules(INetworkAuthorizationRules rules,NetworkAuthorizationPlan plan,bool remove)

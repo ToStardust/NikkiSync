@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import { createPreviewSource } from './source.mjs';
+import { rotateMotionVideoForApp } from './motion-rotation.mjs';
 
 const run = promisify(execFile);
 const fileHash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -76,6 +77,14 @@ test('motion save rotates actual pixels in all four directions and retains frame
       await writeFile(output, image);
       await assertVideo(output, width, height, order);
     }
+    const matchingCover = file('matching-cover.jpg');
+    await run('ffmpeg', ['-v', 'error', '-i', input, '-frames:v', '1', '-y', matchingCover]);
+    const desktop = await rotateMotionVideoForApp(original, 90, process.env.NIKKISYNC_TEST_MOTION_FFMPEG || 'ffmpeg',
+      await readFile(matchingCover));
+    assert.ok(Number.isInteger(desktop.coverFrameIndex) && desktop.coverFrameIndex >= 0 && desktop.coverFrameIndex < 8);
+    const desktopOutput = file('desktop-90.mp4');
+    await writeFile(desktopOutput, desktop.video);
+    await assertVideo(desktopOutput, 64, 96, ['blue', 'red', 'white', 'green']);
     const tagged = file('tagged.mp4');
     await run('ffmpeg', ['-v', 'error', '-display_rotation', '-90', '-i', input, '-c', 'copy', '-y', tagged]);
     const taggedSource = await createPreviewSource([{

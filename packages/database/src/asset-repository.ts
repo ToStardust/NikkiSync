@@ -37,6 +37,19 @@ export class AssetRepository {
     this.journal = new ChangeJournalRepository(database)
   }
 
+  /** Read only: retain existing owners when a scan cannot safely resolve a path collision. */
+  ownersForPaths(pathKeys: readonly string[]): string[] {
+    const query = this.database.connection.prepare('SELECT asset_id FROM resources WHERE path_key = ?')
+    return [...new Set(pathKeys.map(key => query.get(key)?.asset_id).filter((id): id is string => typeof id === 'string'))]
+  }
+
+  readyOriginalSources(): Array<{ source_path: string; sha256: string }> {
+    return this.database.connection.prepare(`
+      SELECT r.source_path, r.sha256 FROM resources r JOIN assets a ON a.asset_id = r.asset_id
+      WHERE a.asset_state = 'ready' AND r.stable_state = 'stable' AND r.role = 'source_high_quality'
+    `).all()
+  }
+
   create(input: CreateAssetInput): number {
     return this.database.transaction(() => {
       const now = input.createdAt ?? new Date().toISOString()

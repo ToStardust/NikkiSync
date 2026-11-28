@@ -20,7 +20,9 @@ import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.security.cert.Certificate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.HttpsURLConnection;
 import org.junit.After;
 import org.junit.Before;
@@ -46,7 +48,7 @@ public final class OriginalVideoSaverTest {
     @After public void cleanup() throws Exception {Thread.interrupted();Files.deleteIfExists(provider.file.toPath());}
     @Test public void copiesExactBytesAndPublishesOnlyAfterReadbackWithProgress() throws Exception {
         List<String> stages=new ArrayList<>();List<Long> completed=new ArrayList<>();
-        Uri result=OriginalVideoSaver.saveDownload(context.getContentResolver(),resource,connection,(stage,done,total)->{
+        Uri result=OriginalVideoSaver.saveDownload(context.getContentResolver(),resource,()->connection,(stage,done,total)->{
             stages.add(stage);if(stage.equals("下载并保存原视频")){assertEquals(bytes.length,total);completed.add(done);}
             if(stage.equals("保存完成"))assertEquals(1,provider.updates);
         });
@@ -59,10 +61,33 @@ public final class OriginalVideoSaverTest {
         assertEquals("保存完成",stages.get(stages.size()-1));assertTrue(connection.disconnected);
     }
     @Test public void zeroDegreeVideoSaveNeverInvokesTheEncoder() throws Exception {
-        MotionVideoSaver.saveDownload(context,resource,connection,0,TaskProgress.NONE,
+        MotionVideoSaver.saveDownload(context,resource,()->connection,0,TaskProgress.NONE,
             (input,degrees,job,safe,progress)->{throw new AssertionError("Zero degrees must copy original bytes");});
         assertArrayEquals(bytes,Files.readAllBytes(provider.file.toPath()));
         assertEquals(1,provider.reads);assertEquals(1,provider.updates);
+    }
+    @Test public void interruptedVideoResumesAndIsReadBackBeforePublication() throws Exception {
+        int offset = 136_002;
+        connection.acceptRanges = true;
+        connection.body = Arrays.copyOf(bytes, offset);
+        Connection tail = new Connection(Arrays.copyOfRange(bytes, offset, bytes.length), resource.sha256());
+        tail.contentRange = "bytes " + offset + "-" + (bytes.length - 1) + "/" + bytes.length;
+        AtomicInteger requests = new AtomicInteger();
+        List<Long> resumes = new ArrayList<>();
+        Uri uri = MotionVideoSaver.saveDownload(context, resource,
+                () -> requests.incrementAndGet() == 1 ? connection : tail, 0,
+                (stage, received, total) -> {
+                    if (stage.contains("正在续传")) resumes.add(received);
+                }, (input, degrees, job, safe, progress) -> { throw new AssertionError("Unexpected rotation"); });
+        assertEquals(provider.uri, uri);
+        assertEquals("bytes=" + offset + "-", tail.requestedRange);
+        assertEquals(List.of((long) offset), resumes);
+        assertEquals(2, requests.get());
+        assertTrue(tail.disconnected);
+        assertEquals(1, provider.inserts);
+        assertEquals(1, provider.reads);
+        assertEquals(1, provider.updates);
+        assertArrayEquals(bytes, Files.readAllBytes(provider.file.toPath()));
     }
     @Test public void clockwise90PublishesTheRotatedVideoInsteadOfTheDownloadedSource() throws Exception {assertRotated(90);}
     @Test public void clockwise180PublishesTheRotatedVideoInsteadOfTheDownloadedSource() throws Exception {assertRotated(180);}
@@ -70,7 +95,7 @@ public final class OriginalVideoSaverTest {
     private void assertRotated(int degrees) throws Exception {
         byte[] exported=("synthetic rotated MP4 "+degrees).getBytes(java.nio.charset.StandardCharsets.UTF_8);
         List<String> stages=new ArrayList<>();File[] temporary={null};
-        MotionVideoSaver.saveDownload(context,resource,connection,degrees,(stage,done,total)->stages.add(stage),
+        MotionVideoSaver.saveDownload(context,resource,()->connection,degrees,(stage,done,total)->stages.add(stage),
             (input,angle,job,safe,progress)->{
                 assertArrayEquals(bytes,Files.readAllBytes(input.toPath()));assertEquals(degrees,angle);
                 temporary[0]=job;progress.accept(50);File output=new File(job,"rotated.mp4");
@@ -85,19 +110,19 @@ public final class OriginalVideoSaverTest {
     }
     @Test public void corruptSourceNeverReachesRotationOrPublication() throws Exception {
         connection.body=bytes.clone();connection.body[200]^=1;
-        assertThrows(java.io.IOException.class,()->MotionVideoSaver.saveDownload(context,resource,connection,90,TaskProgress.NONE,
+        assertThrows(java.io.IOException.class,()->MotionVideoSaver.saveDownload(context,resource,()->connection,90,TaskProgress.NONE,
             (input,degrees,job,safe,progress)->{throw new AssertionError("Corrupt source must not be encoded");}));
         assertEquals(0,provider.inserts);assertTrue(connection.disconnected);
     }
     @Test public void rotationFailureDoesNotPublishAndCleansItsPrivateDirectory() throws Exception {
         File[] temporary={null};
-        assertThrows(java.io.IOException.class,()->MotionVideoSaver.saveDownload(context,resource,connection,90,TaskProgress.NONE,
+        assertThrows(java.io.IOException.class,()->MotionVideoSaver.saveDownload(context,resource,()->connection,90,TaskProgress.NONE,
             (input,degrees,job,safe,progress)->{temporary[0]=job;throw new java.io.IOException("synthetic codec failure");}));
         assertFalse(temporary[0].exists());assertEquals(0,provider.inserts);assertTrue(connection.disconnected);
     }
     @Test public void corruptedRotatedGalleryFileIsRemovedWithoutPublication() throws Exception {
         provider.corruptRead=true;
-        assertThrows(java.io.IOException.class,()->MotionVideoSaver.saveDownload(context,resource,connection,270,TaskProgress.NONE,
+        assertThrows(java.io.IOException.class,()->MotionVideoSaver.saveDownload(context,resource,()->connection,270,TaskProgress.NONE,
             (input,degrees,job,safe,progress)->{File output=new File(job,"rotated.mp4");Files.write(output.toPath(),bytes);return output;}));
         assertEquals(1,provider.deletes);assertEquals(0,provider.updates);
     }
@@ -116,25 +141,36 @@ public final class OriginalVideoSaverTest {
     }
     @Test public void publishFailureCompensatesWithoutReportingCompletion() throws Exception {
         provider.failUpdate=true;List<String> stages=new ArrayList<>();
-        assertThrows(java.io.IOException.class,()->OriginalVideoSaver.saveDownload(context.getContentResolver(),resource,connection,
+        assertThrows(java.io.IOException.class,()->OriginalVideoSaver.saveDownload(context.getContentResolver(),resource,()->connection,
                 (stage,done,total)->stages.add(stage)));
         assertEquals(1,provider.deletes);assertFalse(stages.contains("保存完成"));assertTrue(connection.disconnected);
     }
     @Test public void cancellationDoesNotPublishAnIncompleteVideo() throws Exception {
         Thread.currentThread().interrupt();
-        try{assertThrows(java.io.InterruptedIOException.class,()->OriginalVideoSaver.saveDownload(context.getContentResolver(),resource,connection,TaskProgress.NONE));}
+        try{assertThrows(java.io.InterruptedIOException.class,()->OriginalVideoSaver.saveDownload(context.getContentResolver(),resource,
+                () -> { throw new AssertionError("Canceled transfer must not open a connection"); },TaskProgress.NONE));}
         finally{Thread.interrupted();}
-        assertEquals(0,provider.updates);assertEquals(1,provider.deletes);assertTrue(connection.disconnected);
+        assertEquals(0,provider.updates);assertEquals(0,provider.inserts);
     }
     private void reject() {
-        assertThrows(java.io.IOException.class,()->OriginalVideoSaver.saveDownload(context.getContentResolver(),resource,connection,TaskProgress.NONE));
+        assertThrows(java.io.IOException.class,()->OriginalVideoSaver.saveDownload(context.getContentResolver(),resource,()->connection,TaskProgress.NONE));
         assertEquals(0,provider.updates);assertTrue(connection.disconnected);
     }
     private static final class Connection extends HttpsURLConnection {
-        byte[] body;String hash;boolean disconnected;
+        byte[] body;String hash,contentRange,requestedRange;boolean disconnected,acceptRanges;
         Connection(byte[] body,String hash) throws Exception {super(new URL("https://example.invalid/video"));this.body=body;this.hash=hash;}
-        @Override public int getResponseCode(){return 200;}
-        @Override public String getHeaderField(String key){return "X-NikkiSync-SHA256".equals(key)?hash:null;}
+        @Override public int getResponseCode(){return contentRange==null?200:206;}
+        @Override public void setRequestProperty(String key, String value) {
+            if ("Range".equals(key)) requestedRange = value;
+        }
+        @Override public String getHeaderField(String key){
+            return switch (key) {
+                case "X-NikkiSync-SHA256" -> hash;
+                case "Accept-Ranges" -> acceptRanges ? "bytes" : null;
+                case "Content-Range" -> contentRange;
+                default -> null;
+            };
+        }
         @Override public InputStream getInputStream(){return new ByteArrayInputStream(body);}
         @Override public void disconnect(){disconnected=true;}
         @Override public boolean usingProxy(){return false;}

@@ -7,7 +7,7 @@ export const wechatPanelHtml = `<section class="connection-card glass" aria-labe
  <ol class="connection-steps"><li><span class="step-number">1</span>用微信扫描上方小程序码</li><li><span class="step-number">2</span>在小程序内扫码连接电脑</li><li><span class="step-number">3</span>挑选照片，保存原图到手机</li></ol>
  <button id="wechat-start" class="primary channel-action" aria-haspopup="dialog">微信下载照片 ${icon('arrow')}</button><p id="wechat-summary" class="channel-note" aria-live="polite">照片与视频分别保存 · 连接码 10 分钟内有效</p>
  </section>`
-export const wechatDialogHtml = `<div id="wechat-modal" class="modal" hidden><section class="dialog" role="dialog" aria-modal="true" aria-labelledby="wechat-title" aria-describedby="wechat-description"><div class="dialog-header"><h2 id="wechat-title">连接微信小程序</h2><button id="wechat-close" class="icon-button" aria-label="收起二维码，保持连接">${icon('close')}</button></div><p id="wechat-description" class="dialog-description">先打开「大喵相机助手」小程序，<br>在小程序内扫描下方连接码。手机和电脑需在同一局域网。</p><div id="wechat-qr" class="qr"></div><p id="wechat-state" class="dialog-status" role="status"></p><p id="wechat-expiry" class="dialog-meta"></p><button id="wechat-renew" class="primary dialog-action">生成新连接二维码</button><button id="wechat-organizer" class="secondary dialog-action">收起二维码，前往最近删除</button><button id="wechat-stop" class="secondary dialog-action">结束微信连接</button><p class="dialog-note">收起二维码后仍保持连接，可以进入“最近删除”确认手机申请。<br>重新生成、结束连接或到期后需重新扫码。请勿转发二维码。</p></section></div>`
+export const wechatDialogHtml = `<div id="wechat-modal" class="modal" hidden><section class="dialog" role="dialog" aria-modal="true" aria-labelledby="wechat-title" aria-describedby="wechat-description"><div class="dialog-header"><h2 id="wechat-title">连接微信小程序</h2><button id="wechat-close" class="icon-button" aria-label="收起二维码，保持连接">${icon('close')}</button></div><p id="wechat-description" class="dialog-description">先打开「大喵相机助手」小程序，<br>在小程序内扫描下方连接码。手机和电脑需在同一局域网。<br>如果提示 C02，请到「同步设置 → 本地网络权限」点「一键检查并修复」。</p><div id="wechat-qr" class="qr"></div><p id="wechat-state" class="dialog-status" role="status"></p><p id="wechat-expiry" class="dialog-meta"></p><button id="wechat-renew" class="primary dialog-action">生成新连接二维码</button><button id="wechat-organizer" class="secondary dialog-action">收起二维码，前往最近删除</button><button id="wechat-stop" class="secondary dialog-action">结束微信连接</button><p class="dialog-note">收起二维码后仍保持连接，可以进入“最近删除”确认手机申请。<br>重新生成、结束连接或到期后需重新扫码。请勿转发二维码。</p></section></div>`
 export const wechatPanelScript=`(()=>{
  const token=document.querySelector('meta[name="nikkisync-desktop-token"]').content;
  const entry=document.querySelector('#wechat-entry-code'),entryKey='momo.wechat-entry.seen.v1';
@@ -15,7 +15,16 @@ export const wechatPanelScript=`(()=>{
  if(entry){try{if(localStorage.getItem(entryKey)==='1')entry.open=false}catch{}entry.addEventListener?.('toggle',()=>{if(!entry.open)rememberEntry()});}
  const modal=document.querySelector('#wechat-modal'),qr=document.querySelector('#wechat-qr'),state=document.querySelector('#wechat-state'),expiry=document.querySelector('#wechat-expiry'),start=document.querySelector('#wechat-start'),renew=document.querySelector('#wechat-renew');
  let generation=0,timer,until,polling=false,svg='',sessionState='idle',creating=false;
- const api=async(method,path)=>{const r=await fetch('/api/wechat/'+path,{method,headers:{'X-NikkiSync-Desktop-Token':token}});if(!r.ok)throw new Error('连接未能开启，请确认电脑有局域网连接及可用照片后重试');return r.json()};
+ const api=async(method,path)=>{
+  const r=await fetch('/api/wechat/'+path,{method,headers:{'X-NikkiSync-Desktop-Token':token}});
+  if(r.status===409&&method==='POST'){
+   const detail=await r.json();
+   if(detail.error==='mini_program_port_unavailable'&&[28081,28082].includes(detail.port))
+    throw new Error('小程序端口 '+detail.port+' 暂不可用。请从托盘退出旧版助手或其他占用该端口的程序，再生成连接码。');
+  }
+  if(!r.ok)throw new Error('连接未能开启，请确认电脑有局域网连接及可用照片后重试');
+  return r.json();
+ };
  function release(){clearInterval(timer);timer=undefined;qr.replaceChildren();expiry.textContent='';svg='';until=undefined;sessionState='idle';}
  function close(){modal.hidden=true;qr.replaceChildren();window.nikkiDesktop?.closeDialog(modal);start.focus();}
  async function stop(){const current=++generation;release();close();start.disabled=true;try{await api('DELETE','session');document.querySelector('#wechat-summary').textContent='微信连接已结束';}catch{document.querySelector('#wechat-summary').textContent='结束状态暂不可用，请检查连接';}finally{if(current===generation)start.disabled=renew.disabled=false;}}

@@ -38,28 +38,59 @@ export class ScanReconciler {
   private readonly resolver = new AssetResolver()
   constructor(private readonly assets: AssetRepository, private readonly motionGraceMs = 2000) {}
 
-  async reconcile(resources: DiscoveredResource[], roots: string[], onAssetProcessed?: () => void): Promise<Pick<ScanResult, 'assetsCreated' | 'assetsUpdated' | 'assetsDeleted' | 'journalRevisions' | 'pendingPaths'>> {
+  async reconcile(resources: DiscoveredResource[], roots: string[], onAssetProcessed?: () => void,
+    exports?: { resources: DiscoveredResource[]; select: (items: DiscoveredResource[]) => DiscoveredResource[] }
+  ): Promise<Pick<ScanResult, 'assetsCreated' | 'assetsUpdated' | 'assetsDeleted' | 'journalRevisions' | 'pendingPaths'> & {pathConflicts:number; exportsSuppressed:number}> {
     let operation: 'build-snapshots' | 'write-asset' | 'mark-missing' = 'build-snapshots'
     let processedAssets=0
     try {
-    const now = new Date().toISOString(); const snapshots = this.buildSnapshots(resources, now)
+    const now = new Date().toISOString()
+    const snapshots: AssetSnapshot[] = []
     let created = 0; let updated = 0; let superseded = 0; const revisions: number[] = []
-    const activeAssetIds=new Set(snapshots.map(snapshot=>snapshot.assetId))
-    operation='write-asset'
-    for (const snapshot of snapshots) {
-      const result = this.assets.reconcile(snapshot,{activeAssetIds,completedRoots:roots})
+    const activeAssetIds=new Set<string>()
+    const protectedOwners=new Set<string>(),conflictPaths:string[]=[]
+    const write = (items: DiscoveredResource[]) => {
+      operation='build-snapshots'
+      const batch = this.buildSnapshots(items, now)
+      for (const snapshot of batch) activeAssetIds.add(snapshot.assetId)
+      snapshots.push(...batch)
+      operation='write-asset'
+      const batchOwners = new Set<string>()
+      for (const snapshot of batch) {
+      let result
+      try { result = this.assets.reconcile(snapshot,{activeAssetIds,completedRoots:roots}) }
+      catch(error) {
+        // Do not guess ownership or erase data when an older index has a path
+        // assigned to a different record. The transaction has rolled back.
+        if (!(error instanceof Error) || !/UNIQUE constraint failed:\s*resources\.path_key\b/i.test(error.message)) throw error
+        const owners=this.assets.ownersForPaths(snapshot.resources.map(resource=>resource.pathKey))
+        if (!owners.length) throw error
+        for(const owner of owners) batchOwners.add(owner)
+        conflictPaths.push(...snapshot.resources.map(resource=>resource.sourcePath))
+        processedAssets++;onAssetProcessed?.();continue
+      }
       if (result.kind === 'created') created += 1
       if (result.kind === 'updated') updated += 1
       for(const change of result.supersededChanges??[]){revisions.push(change.revision);superseded++}
       if (result.revision !== undefined) revisions.push(result.revision)
       processedAssets++
       onAssetProcessed?.()
+      }
+      // Settle conflicted owners before deciding whether screenshot copies can be omitted.
+      for(const owner of batchOwners){
+        protectedOwners.add(owner)
+        const old=this.assets.getById(owner)
+        if(old && old.asset_state!=='deleted'){revisions.push(this.assets.softDelete(owner));superseded++}
+      }
     }
+    write(resources)
+    const keptExports = exports ? exports.select(exports.resources) : []
+    if (keptExports.length) write(keptExports)
     operation='mark-missing'
-    const deleted = this.assets.markMissingByRoots(snapshots.map((snapshot) => snapshot.assetId), roots)
+    const deleted = this.assets.markMissingByRoots([...activeAssetIds,...protectedOwners], roots)
     revisions.push(...deleted.map((item) => item.revision))
-    return { assetsCreated: created, assetsUpdated: updated, assetsDeleted: deleted.length+superseded, journalRevisions: revisions, pendingPaths: this.pending(resources,snapshots) }
-    } catch(error) { throw new ScanIndexFailure(error,operation,processedAssets,resources.length) }
+    return { assetsCreated: created, assetsUpdated: updated, assetsDeleted: deleted.length+superseded, journalRevisions: revisions, pendingPaths: [...this.pending([...resources,...keptExports],snapshots),...conflictPaths], pathConflicts:conflictPaths.length, exportsSuppressed:(exports?.resources.length??0)-keptExports.length }
+    } catch(error) { throw new ScanIndexFailure(error,operation,processedAssets,resources.length+(exports?.resources.length??0)) }
   }
 
   private pending(resources: DiscoveredResource[],snapshots:AssetSnapshot[]): string[] {

@@ -15,7 +15,7 @@ import app.nikkisync.mobile.model.Models.AssetSummary;
 import app.nikkisync.mobile.model.Models.MediaResource;
 import app.nikkisync.mobile.net.NikkiSyncClient;
 import app.nikkisync.mobile.media.GallerySavePolicy;
-import app.nikkisync.mobile.util.Hex;
+import app.nikkisync.mobile.media.PhotoTransfer;
 import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -23,9 +23,6 @@ import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
-import java.nio.file.StandardOpenOption;
-import java.security.DigestInputStream;
-import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -33,7 +30,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
-import javax.net.ssl.HttpsURLConnection;
 
 /** The only new Live export entry: verified inputs -> paired rotation -> container -> validation -> publication. */
 @UnstableApi
@@ -62,19 +58,27 @@ public final class LivePhotoExporter {
             if(!("image/jpeg".equals(image.mimeType())||"jpg".equalsIgnoreCase(image.fileExt())||"jpeg".equalsIgnoreCase(image.fileExt())))throw new IOException("当前 Live 封装仅支持 JPEG 封面");
             if(!"video/mp4".equals(motion.mimeType()))throw new IOException("当前 Live 封装仅支持 MP4 动态资源");
             File jpg=new File(job,"source.jpg"),mp4=new File(job,"source.mp4");
-            progress.onProgress("下载并校验 Live 原始资源",0);download(client,asset.assetId(),image,jpg);download(client,asset.assetId(),motion,mp4);
+            download(client, asset.assetId(), image, jpg, "下载 Live 封面", progress);
+            download(client, asset.assetId(), motion, mp4, "下载 Live 视频", progress);
             // Bound the JPEG buffer copies too; zero-degree exports never silently downsample.
             Runtime runtime=Runtime.getRuntime();long available=runtime.maxMemory()-(runtime.totalMemory()-runtime.freeMemory());
             if(jpg.length()*4+32L*1024*1024>available)throw new IOException("当前内存不足以无损重封装大图，未降低画质");
-            VideoFacts sourceFacts=VideoFacts.read(mp4);
+            VideoFacts sourceFacts=degrees==0?VideoFacts.read(mp4):LivePhotoRotation.readForRotation(mp4);
             progress.onProgress(degrees==0?"保留原始画面":"同步旋转封面和视频",0);
-            LivePhotoRotation.Output rotated=LivePhotoRotation.rotate(context,jpg,mp4,degrees,job,cleanupSafe,
-                value->progress.onProgress("旋转 Live 视频",value));
             Long preferred=detail.presentationTimestampUs();
+            DesktopVideoRotation.Cover sourceCover = preferred!=null && preferred>=0 && preferred<sourceFacts.durationUs()
+                ? null : new DesktopVideoRotation.Cover(jpg,image.resourceId());
+            var desktop=DesktopVideoRotation.request(client,asset.assetId(),motion.resourceId(),sourceCover,
+                (stage,done,total)->progress.onProgress(stage,total>0?(int)(done*100/total):0));
+            LivePhotoRotation.Output rotated=LivePhotoRotation.rotate(context,jpg,mp4,degrees,job,cleanupSafe,
+                value->progress.onProgress("旋转 Live 视频",value),sourceFacts,desktop);
             if(degrees!=0 && preferred!=null && preferred>=0){
                 preferred=preferred-sourceFacts.sampleTimesUs().get(0)+rotated.videoFacts().sampleTimesUs().get(0);
             }
-            CoverFrameMatcher.Match cover=CoverFrameMatcher.find(rotated.image(),rotated.video(),rotated.videoFacts(),preferred);
+            Integer desktopFrame=rotated.desktopCoverFrame();
+            CoverFrameMatcher.Match cover=desktopFrame==null
+                ? CoverFrameMatcher.find(rotated.image(),rotated.video(),rotated.videoFacts(),preferred)
+                : new CoverFrameMatcher.Match(rotated.videoFacts().sampleTimesUs().get(desktopFrame),desktopFrame,"desktop_sample_match_v1",Double.NaN);
             long savedAt=System.currentTimeMillis();
             File galleryImage=GallerySavePolicy.prepareLiveImage(rotated.image(),job,savedAt);
             File vendorImage=vendorImage(profile,galleryImage,job);
@@ -96,18 +100,10 @@ public final class LivePhotoExporter {
             }
         }
     }
-    private static void download(NikkiSyncClient client,String assetId,MediaResource resource,File target)throws Exception{
-        HttpsURLConnection connection=client.resource(assetId,resource.resourceId());
-        try{
-            if(connection.getResponseCode()!=200)throw new IOException("Live 资源请求失败：HTTP "+connection.getResponseCode());
-            String expected=connection.getHeaderField("X-NikkiSync-SHA256");
-            if(expected==null||!expected.matches("[0-9a-fA-F]{64}"))throw new IOException("PC 未返回有效 Live 资源校验值");
-            MessageDigest digest=MessageDigest.getInstance("SHA-256");
-            try(InputStream in=new DigestInputStream(connection.getInputStream(),digest);OutputStream out=new BufferedOutputStream(Files.newOutputStream(target.toPath(),StandardOpenOption.CREATE_NEW))){
-                byte[] buffer=new byte[128*1024];int n;while((n=in.read(buffer))!=-1){if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("Live 下载已取消");out.write(buffer,0,n);}
-            }
-            if(!Hex.lower(digest.digest()).equalsIgnoreCase(expected))throw new IOException("Live 原始资源 SHA-256 不匹配");
-        }finally{connection.disconnect();}
+    private static void download(NikkiSyncClient client, String assetId, MediaResource resource, File target,
+                                 String stage, Progress progress) throws Exception {
+        PhotoTransfer.downloadResource(() -> client.resource(assetId, resource.resourceId()), resource, target, stage,
+                (label, done, total) -> progress.onProgress(label, total > 0 ? (int) (done * 100.0 / total) : 0));
     }
     private static File vendorImage(LivePhotoProfile profile,File source,File job)throws IOException{
         if(profile!=LivePhotoProfile.OPLUS&&profile!=LivePhotoProfile.VIVO_LEGACY_PAIR&&profile!=LivePhotoProfile.VIVO_SINGLE_XMP)return source;

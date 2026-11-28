@@ -102,7 +102,7 @@ public sealed partial class UpdateWindow : Window
             timeout.CancelAfter(TimeSpan.FromSeconds(35));
             using var http = new UpdateHttp();
             var update = await new DesktopUpdateSource(http, DesktopRelease.CreateVerifier(), DesktopRelease.Build)
-                .CheckAsync(ReadSource() ?? DesktopRelease.DefaultManifestUrl, timeout.Token);
+                .CheckConfiguredAsync(ReadSource(), timeout.Token);
             if (update is null)
             {
                 _update = null;

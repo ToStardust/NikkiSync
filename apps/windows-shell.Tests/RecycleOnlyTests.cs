@@ -1,10 +1,32 @@
 using System.IO;
 using System.Security.Cryptography;
+using System.Runtime.InteropServices;
 using NikkiSync.WindowsShell.Services;
 using Xunit;
 
 public class RecycleOnlyTests
 {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern bool CreateHardLink(string newName,string existingName,IntPtr securityAttributes);
+
+    [Fact]public void EnumerateHardLinksAndGuardEachSelectedPath()
+    {
+        string dir=Path.Combine(Path.GetTempPath(),"momo-hardlinks-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);
+        try
+        {
+            string source=Path.Combine(dir,"photo.jpeg"),alias=Path.Combine(dir,"alias.jpeg"),other=Path.Combine(dir,"other.jpeg");
+            File.WriteAllText(source,"original");File.WriteAllText(other,"unrelated");
+            Assert.True(CreateHardLink(alias,source,IntPtr.Zero));
+            string hash=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(source))).ToLowerInvariant();
+            var links=RecycleOnly.FindHardLinks(source);
+            Assert.Equal(new[]{alias,source}.OrderBy(x=>x,StringComparer.OrdinalIgnoreCase),links.OrderBy(x=>x,StringComparer.OrdinalIgnoreCase));
+            using var lease=RecycleOnly.OpenVerified(source,hash,8);
+            Assert.NotNull(lease);Assert.True(lease.IsCurrent());
+            File.Move(source,source+".moved");File.WriteAllText(source,"different");
+            Assert.False(lease.IsCurrent());Assert.Equal("original",File.ReadAllText(alias));
+        }
+        finally{Directory.Delete(dir,true);}
+    }
     [Fact]public void PermanentDeleteOrChangedFileIsVetoedBeforeOperation()
     {
         var safe=new RecycleOnly.RecycleSink(()=>true);

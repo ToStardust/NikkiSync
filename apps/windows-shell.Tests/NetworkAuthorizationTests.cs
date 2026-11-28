@@ -86,6 +86,35 @@ public class NetworkAuthorizationTests
     public void WindowsAcceptsTheNarrowRuleWithoutAddingItToTheFirewall() =>
         Assert.True(NetworkAuthorization.VerifyRuleConstruction(NetworkAuthorizationPlan.Create(@"C:\example\NikkiSync-PC-service.exe",28080)));
 
+    [Theory]
+    [InlineData(28080, 28081)]
+    [InlineData(28081, 28082)]
+    public void CompatibleEditionAddsBothExactPortsAndCanRevokeBoth(int appPort, int miniPort)
+    {
+        var app = NetworkAuthorizationPlan.Create(@"C:\example\NikkiSync-PC-service.exe", appPort);
+        var mini = app.ForMiniProgram();
+        var rules = new PortRules();
+        Assert.Equal(0, NetworkAuthorization.ApplyConnectionRules(rules, app, false, false));
+        Assert.Equal(new[] { app }, rules.Rules.Values);
+        Assert.Equal(0, NetworkAuthorization.ApplyConnectionRules(rules, app, true, false));
+        Assert.Equal(new[] { appPort, miniPort }, rules.Rules.Values.Select(rule => rule.Port).Order().ToArray());
+        Assert.Equal("LocalSubnet", mini.RemoteAddresses);
+        Assert.Equal(app.Program, mini.Program);
+        Assert.True(NetworkAuthorization.VerifyRuleConstruction(mini));
+        Assert.Equal(8, NetworkAuthorization.ApplyConnectionRules(rules, app, true, false));
+        Assert.Equal(9, NetworkAuthorization.ApplyConnectionRules(rules, app, true, true));
+        Assert.Empty(rules.Rules);
+    }
+
+    private sealed class PortRules : INetworkAuthorizationRules
+    {
+        public readonly Dictionary<string, NetworkAuthorizationPlan> Rules = new(StringComparer.Ordinal);
+        public NetworkRulePresence? Find(NetworkAuthorizationPlan plan) =>
+            Rules.TryGetValue(plan.RuleName, out var stored) ? new(true, stored == plan) : null;
+        public void Add(NetworkAuthorizationPlan plan) => Rules.Add(plan.RuleName, plan);
+        public void Remove(string name) => Rules.Remove(name);
+    }
+
     [Fact]
     public void PermissionIsBoundToBackendPortAndLocalSubnet()
     {
@@ -136,6 +165,8 @@ public class NetworkAuthorizationTests
         Assert.Equal("runas",info.Verb);
         Assert.Equal(new[]{"--authorize-network",plan.Program,"28080","allow"},info.ArgumentList);
         Assert.Equal("remove",NetworkAuthorization.CreateElevationStartInfo(info.FileName,plan,true).ArgumentList[3]);
+        Assert.Equal("--include-mini-program", NetworkAuthorization.CreateElevationStartInfo(info.FileName, plan, false, true).ArgumentList[4]);
+        Assert.Equal("--include-mini-program", WindowsNetworkConflict.Elevation(info.FileName, plan, "192.168.1.8", false, true).ArgumentList[5]);
     }
 
     [Theory]

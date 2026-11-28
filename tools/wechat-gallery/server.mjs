@@ -26,13 +26,32 @@ export function createGalleryServer(config, source, { now = Date.now, events = {
   const server = net.createServer(socket => {
     socket.on('error', () => {});
     if (closed || claimed&&!resumeKey || now() >= expires || sockets.size>=(claimed?2:1) || attempts++ >= 32) { socket.destroy(); return; }
-    const resuming=claimed;sockets.add(socket);let peer,stage=0,busy=false,lastReq=0,authenticated=false,upload;
+    const resuming=claimed;sockets.add(socket);let peer,stage=0,busy=false,lastReq=0,authenticated=false,upload,photoAck;
     const write = async bytes => {
       if (closed || socket.destroyed || now() >= expires) throw new Error('Expired');
       const encoded = wire.frame(bytes); if ((sent += encoded.length) > totalLimit) throw new Error('Transfer limit');
       if (!socket.write(encoded)) await new Promise((resolve, reject) => { const drain = () => { cleanup(); resolve(); }, ended = () => { cleanup(); reject(new Error('Closed')); }, cleanup = () => { socket.off('drain', drain); socket.off('close', ended); }; socket.once('drain', drain); socket.once('close', ended); });
     };
     const control = response => write(peer.encrypt(api.encode(response)));
+    const writeImage = async (image, req, startOffset) => {
+      let offset = startOffset ?? 0;
+      while (offset < image.length) {
+        const end = startOffset === undefined ? image.length : Math.min(offset + api.PHOTO_WINDOW_BYTES, image.length);
+        // Arm before writing: the phone can confirm while the last socket write awaits drain.
+        const confirmation = startOffset === undefined ? null : new Promise(resolve => {
+          photoAck = {req, offset:end, finish:resolve};
+        });
+        const timeout = confirmation && setTimeout(() => socket.destroy(), 30000);
+        try {
+          while (offset < end) {
+            const next = Math.min(offset + 4096, end);
+            await write(peer.encrypt(image.subarray(offset, next)));
+            offset = next;
+          }
+          if (confirmation && !await confirmation) throw new Error('Photo window interrupted');
+        } finally { clearTimeout(timeout); photoAck = undefined; }
+      }
+    };
     const handle = async request => {
       try {
         if(request.kind==='session'&&checked.resume===1){
@@ -51,6 +70,7 @@ export function createGalleryServer(config, source, { now = Date.now, events = {
                 value = { motionRotation: liveProfile && source.motionRotation === true };
                 if (liveProfile && checked.resume === 1) {
                   value.connectedSession = true;
+                  value.photoWindowBytes = api.PHOTO_WINDOW_BYTES;
                   if (source.previewCacheKeys && source.cachedDetails) value.galleryCache = true;
                   browseBudget = galleryLimit === api.MAX_GALLERY_ITEMS ? api.MAX_EXTENDED_BROWSE_REQUESTS : api.MAX_BROWSE_REQUESTS;
                   value.browseRequests = browseBudget;
@@ -145,7 +165,17 @@ export function createGalleryServer(config, source, { now = Date.now, events = {
         } else if (request.kind === 'get' || (['original','export','icon'].includes(request.kind) && download)||(['motion','live'].includes(request.kind)&&liveProfile)) {
           const live=request.kind==='live',motion=request.kind==='motion',media=live||motion,icon=request.kind==='icon',exported=request.kind==='export';
           const rotatedMotion = motion && request.rotation !== undefined;
-          api.fields(request, icon?['kind','req','id','key']:exported||live?['kind','req','id','options']:rotatedMotion?['kind','req','id','rotation']:['kind','req','id']);
+          const windowed = liveProfile && checked.resume === 1 && (request.kind === 'original' || exported) && request.offset !== undefined;
+          const keys = icon?['kind','req','id','key']:exported||live?['kind','req','id','options']:rotatedMotion?['kind','req','id','rotation']:['kind','req','id'];
+          if (windowed) {
+            keys.push('offset');
+            if (!Number.isInteger(request.offset) || request.offset < 0 || request.offset > api.MAX_ORIGINAL) throw new Error('Photo offset');
+            if (request.offset > 0) {
+              keys.push('sha256');
+              if (typeof request.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(request.sha256)) throw new Error('Photo resume hash');
+            }
+          }
+          api.fields(request, keys);
           if (!/^[a-f0-9]{32}$/.test(request.id)||icon&&!/^[a-f0-9]{32}$/.test(request.key)) throw new Error('Id');
           if(exported||live)api.validateExportOptions(request.options);
           let image, mime='image/jpeg',extra={}; const original=request.kind === 'original',full=original||exported||media;
@@ -163,8 +193,16 @@ export function createGalleryServer(config, source, { now = Date.now, events = {
           catch { await control({ kind: 'error', req: request.req }); return; }
           try {
             if (!(image instanceof Uint8Array) || image.length < 4 || image.length > (media?api.MAX_LIVE:icon?262144:full ? api.MAX_ORIGINAL : api.MAX_IMAGE) || !(live?mime==='application/x-livp':motion?mime==='video/mp4':['image/jpeg','image/png'].includes(mime))||icon&&(mime!=='image/png'||!['item','category'].includes(extra.source))) throw new Error('Image limit');
-            await control({ kind: media?request.kind:icon?'icon':exported?'export':original ? 'original' : 'photo', req: request.req, id: request.id, size: image.length, sha256: createHash('sha256').update(image).digest('hex'), mime,...extra });
-            for (let offset = 0; offset < image.length; offset += 4096) await write(peer.encrypt(image.subarray(offset, offset + 4096)));
+            const sha256 = createHash('sha256').update(image).digest('hex');
+            if (windowed) {
+              if (request.offset > 0 && (request.offset > image.length || request.sha256 !== sha256)) {
+                await control({kind:'error',req:request.req,code:'photo-changed'});
+                return;
+              }
+              extra.offset = request.offset;
+            }
+            await control({ kind: media?request.kind:icon?'icon':exported?'export':original ? 'original' : 'photo', req: request.req, id: request.id, size: image.length, sha256, mime,...extra });
+            await writeImage(image, request.req, windowed ? request.offset : undefined);
             await control({ kind: 'end', req: request.req, id: request.id,...(icon?{key:request.key}:{}) });
             if (full) events.transferred?.();
           } finally { image.fill(0); }
@@ -186,9 +224,15 @@ export function createGalleryServer(config, source, { now = Date.now, events = {
           const work=workTail.then(()=>{if(socket.destroyed||closed){request.image.fill(0);return;}return handle(request)});workTail=work.catch(()=>socket.destroy());
         }return;
       }
-      if (busy) throw new Error('Concurrent request');
       const plain = peer.decrypt(bytes); let request;
       try { request = api.decode(plain); } finally { plain.fill(0); }
+      if (photoAck) {
+        api.fields(request,['kind','req','offset']);
+        if (request.kind !== 'photoAck' || request.req !== photoAck.req || request.offset !== photoAck.offset) throw new Error('Unexpected photo acknowledgement');
+        photoAck.finish(true); photoAck = undefined;
+        return;
+      }
+      if (busy) throw new Error('Concurrent request');
       if (!Number.isInteger(request.req) || request.req !== lastReq + 1 || checked.resume===1&&lastReq===0&&request.kind!=='session') throw new Error('Request order');
       if (browseBudget && api.isBrowseRequest(request.kind,request.action)) {
         if (++browseQuota > browseBudget) throw new Error('Browse quota');
@@ -206,7 +250,7 @@ export function createGalleryServer(config, source, { now = Date.now, events = {
     }, totalLimit);
     socket.setTimeout(Math.max(1, Math.min(30000, expires - now())), () => socket.destroy());
     socket.on('data', bytes => { try {if((received+=bytes.length)>totalLimit)throw new Error('Transfer limit');decoder.feed(Uint8Array.from(bytes)); } catch { socket.destroy(); } });
-    socket.on('close', () => { upload?.image.fill(0);upload=undefined;sockets.delete(socket); decoder.close(); peer?.close(); if (authenticated&&activeSocket===socket){activeSocket=undefined;void source.deletionDisconnected?.().catch(()=>{});events.disconnected?.();} });
+    socket.on('close', () => { photoAck?.finish(false);upload?.image.fill(0);upload=undefined;sockets.delete(socket); decoder.close(); peer?.close(); if (authenticated&&activeSocket===socket){activeSocket=undefined;void source.deletionDisconnected?.().catch(()=>{});events.disconnected?.();} });
   });
   let stopping;
   const stop = () => {if(stopping)return stopping;clearTimeout(expiryTimer);closed=true;key.fill(0);resumeKey?.fill(0);resumeKey=undefined;const cancelled=source.deletionDisconnected?.();for(const socket of sockets)socket.destroy();stopping=new Promise(resolve=>server.close(resolve)).then(async()=>{await cancelled;await workTail;source.close?.()});return stopping;};

@@ -162,3 +162,44 @@ test('packaging integrates one gallery service with scanning/APK pairing, no sep
   assert.match(app,/await wechat\?\.stop\(\)/);
   assert.doesNotMatch(app,/spawn\([^\n]*node/);
 });
+
+test('new Mini Program codes reuse the authorized port and wait for an in-progress close', async () => {
+ const { WeChatGalleryService, miniProgramPortForSyncPort } = await import('../../apps/pc-companion/dist/src/wechat/WeChatGalleryService.js');
+ assert.equal(miniProgramPortForSyncPort(28080), 28081);
+ assert.equal(miniProgramPortForSyncPort(28081), 28082);
+ const port = miniProgramPortForSyncPort(28080);
+ const payloads = [];
+ let inUse = false, finishClose;
+ const service = new WeChatGalleryService({
+  host: '192.168.1.8', port,
+  snapshot: async () => ({count: 1}),
+  qrSvg: async raw => { payloads.push(JSON.parse(raw)); return '<svg/>'; },
+  listen: async config => {
+   assert.equal(config.port, port);
+   assert.equal(inUse, false, 'the old socket must release the port before the new listener is opened');
+   inUse = true;
+   return { port, stop: () => new Promise(resolve => {
+    finishClose = () => { inUse = false; resolve(); };
+   }) };
+  }
+ });
+ await service.start();
+ const stopping = service.stop();
+ const restarting = service.start();
+ const wasClosed = restarting.then(() => false, () => false);
+ try {
+  const pending = await Promise.race([wasClosed, new Promise(resolve => setImmediate(() => resolve(true)))]);
+  assert.equal(pending, true);
+  finishClose();
+  await stopping;
+  await restarting;
+  assert.deepEqual(payloads.map(payload => payload.port), [port, port]);
+  assert.ok(payloads[0].sessionId !== payloads[1].sessionId && payloads[0].key !== payloads[1].key);
+ } finally {
+  finishClose?.();
+  await Promise.allSettled([stopping, restarting]);
+  const closed = service.stop();
+  finishClose?.();
+  await closed;
+ }
+});

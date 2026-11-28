@@ -15,8 +15,10 @@ import java.nio.file.Files;
 import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
 import java.security.Signature;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.*;
@@ -24,6 +26,10 @@ import static org.junit.Assert.*;
 public class AndroidUpdateClientTest {
     @Rule public TemporaryFolder directory=new TemporaryFolder();
     private static final URI FEED=URI.create("https://example.test/update.json");
+    private static final URI GITHUB_FEED=URI.create("https://raw.githubusercontent.com/ToStardust/NikkiSync/update-channel/android/MomoCamera-Android-update.json");
+    private static final URI CNB_FEED=URI.create("https://cnb.cool/nikkisync/icon-packs/-/releases/download/android-update-test/MomoCamera-Android-update.json");
+    private static final URI GITHUB_APK=URI.create("https://github.com/ToStardust/NikkiSync/releases/download/android-update-test/MomoCamera-Android-1.0.33.apk");
+    private static final URI CNB_APK=URI.create("https://cnb.cool/nikkisync/icon-packs/-/releases/download/android-update-test/MomoCamera-Android-1.0.33.apk");
     private static final String APP="app.nikkisync.mobile";
     private static final byte[] APK="synthetic APK bytes for transport testing".getBytes(StandardCharsets.UTF_8);
 
@@ -70,6 +76,56 @@ public class AndroidUpdateClientTest {
         assertEquals(1,verified.get());
         assertArrayEquals(APK,Files.readAllBytes(apk.toPath()));
         assertFalse(new File(cache,update().sha256()+".part.apk").exists());
+    }
+
+    @Test public void triesGitHubThenReadsTheEntireSignedCnbFeed() throws Exception {
+        var key=KeyPairGenerator.getInstance("RSA").generateKeyPair();
+        byte[] primary=manifest(62,GITHUB_APK.toString());
+        byte[] backup=manifest(61,CNB_APK.toString());
+        var signer=Signature.getInstance("SHA256withRSA");
+        signer.initSign(key.getPrivate());
+        signer.update(backup);
+        byte[] signature=signer.sign();
+        List<URI> requests=new ArrayList<>();
+        var client=new AndroidUpdateClient(key.getPublic(),(url,offset)->{
+            requests.add(url);
+            if(url.equals(GITHUB_FEED))return response(200,null,new ByteArrayInputStream(primary));
+            if(url.equals(URI.create(GITHUB_FEED+".sig")))return response(403,null,new ByteArrayInputStream(new byte[0]));
+            return response(200,null,new ByteArrayInputStream(url.equals(CNB_FEED)?backup:signature));
+        });
+
+        assertEquals(CNB_APK,client.check(GITHUB_FEED,APP,60).apk());
+        assertEquals(List.of(GITHUB_FEED,URI.create(GITHUB_FEED+".sig"),CNB_FEED,URI.create(CNB_FEED+".sig")),requests);
+    }
+
+    @Test public void resumesAGitHubApkOnCnbBeforeVerification() throws Exception {
+        int nextOffset=9;
+        List<URI> requests=new ArrayList<>();
+        var client=client((url,offset)->{
+            requests.add(url);
+            if(url.equals(GITHUB_APK)){
+                assertEquals(0,offset);
+                return response(200,null,new ByteArrayInputStream(Arrays.copyOf(APK,nextOffset)));
+            }
+            assertEquals(CNB_APK,url);
+            assertEquals(nextOffset,offset);
+            return response(206,"bytes "+nextOffset+"-"+(APK.length-1)+"/"+APK.length,
+                    new ByteArrayInputStream(Arrays.copyOfRange(APK,nextOffset,APK.length)));
+        });
+        var mirrored=new AndroidUpdateClient.Release("1.0.33",61,GITHUB_APK,APK.length,sha(),"");
+        File file=client.download(mirrored,directory.getRoot(),(apk,release)->{},(bytes,total)->{});
+        assertArrayEquals(APK,Files.readAllBytes(file.toPath()));
+        assertEquals(List.of(GITHUB_APK,CNB_APK),requests);
+    }
+
+    @Test public void invalidOfficialFeedSignatureDoesNotSwitchHosts() throws Exception {
+        var key=KeyPairGenerator.getInstance("RSA").generateKeyPair();
+        byte[] primary=manifest(62,GITHUB_APK.toString());
+        var client=new AndroidUpdateClient(key.getPublic(),(url,offset)->{
+            assertEquals("raw.githubusercontent.com",url.getHost());
+            return response(200,null,new ByteArrayInputStream(url.equals(GITHUB_FEED)?primary:new byte[256]));
+        });
+        assertThrows(AndroidUpdateClient.VerificationException.class,()->client.check(GITHUB_FEED,APP,60));
     }
 
     @Test public void rejectsCorruptPayloadAndWrongArchiveIdentity() throws Exception {

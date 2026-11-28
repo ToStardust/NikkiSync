@@ -79,6 +79,7 @@ import app.nikkisync.mobile.share.ShareCardPreviewDialog;
 import app.nikkisync.mobile.media.live.LivePhotoControls;
 import app.nikkisync.mobile.media.live.LivePhotoExporter;
 import app.nikkisync.mobile.media.live.LivePhotoProfile;
+import app.nikkisync.mobile.media.live.LivePhotoRotation;
 import app.nikkisync.mobile.inspiration.InspirationPage;
 import app.nikkisync.mobile.ui.ClothingSearchGrid;
 import app.nikkisync.mobile.ui.GalleryAdapter;
@@ -134,6 +135,8 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
     private static final String PROJECT_URL = "https://github.com/ToStardust/NikkiSync";
     private static final String UPDATES_URL = PROJECT_URL + "/releases";
     private static final String DOWNLOADS_URL = "https://pan.baidu.com/s/5bb_o2A8iJ2MR4f_hRBlPCw";
+    private static final String QUARK_DOWNLOADS_URL = "https://pan.quark.cn/s/3d5a764a196c";
+    private static final String DESKTOP_GUIDE_SEEN = "desktopInstallGuideSeen";
     private static final String NIKKI_GALLERY_URL = "https://github.com/QianQianLuLu1/NikkiGallery";
     private static final String NIKKI_ALBUMS_URL = "https://github.com/RanAxro/nikki_albums";
     private static final String MEOW_STAR_MAP_URL = "https://github.com/QianQianLuLu1/MeowStarMap";
@@ -314,7 +317,12 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         pairedServer = serverStore.load();
         if (pairedServer != null) recentPhotoIds = recentPhotoBatchStore.load(app.nikkisync.mobile.storage.OrganizerStore.scope(pairedServer));
         updatePairButton();
-        requestNearbyAndDiscover();
+        Intent launch = getIntent();
+        boolean showDesktopGuide = BuildConfig.STORE_SUBMISSION && pairedServer == null
+                && (launch == null || launch.getAction() == null || Intent.ACTION_MAIN.equals(launch.getAction()))
+                && !getPreferences(MODE_PRIVATE).getBoolean(DESKTOP_GUIDE_SEEN, false);
+        if (showDesktopGuide) showDesktopInstallGuide(true);
+        else requestNearbyAndDiscover();
         handleIntent(getIntent());
         if (pairedServer != null) setStatus("正在连接已配对电脑…");
         else if (identity.wasRecovered()) setStatus("安全密钥已重建 · 请重新配对电脑");
@@ -766,11 +774,15 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
     }
 
     private app.nikkisync.mobile.ui.chrome.ChromeHost createMySubpage(String title,LinearLayout body) {
+        return createMySubpage(title, body, "返回");
+    }
+
+    private app.nikkisync.mobile.ui.chrome.ChromeHost createMySubpage(String title, LinearLayout body, String backLabel) {
         var page=new app.nikkisync.mobile.ui.chrome.ChromeHost(this);
         page.contentLayer().setBackgroundResource(R.drawable.bg_gallery_ambient);
         LinearLayout header=new LinearLayout(this);header.setGravity(Gravity.CENTER_VERTICAL);header.setPadding(0,dp(12),0,dp(12));
         header.addView(text(title,25,true,getColor(R.color.text_primary)),new LinearLayout.LayoutParams(0,-2,1));
-        Button back=button("返回");back.setOnClickListener(v->navigation.dismiss(page));header.addView(back);
+        Button back=button(backLabel);back.setOnClickListener(v->navigation.dismiss(page));header.addView(back);
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setVerticalScrollBarEnabled(false);
         body.setOrientation(LinearLayout.VERTICAL);body.setPadding(0,dp(8),0,dp(24));scroll.addView(body);
         page.contentLayer().addView(scroll,new FrameLayout.LayoutParams(-1,-1));
@@ -789,6 +801,11 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
     private void refreshSettingsPage() {
         if(settingsContent==null)return;
         settingsContent.removeAllViews();
+
+        if (BuildConfig.STORE_SUBMISSION) {
+            addMyActionCard(settingsContent, "安装电脑端", "查看 Windows 电脑助手下载地址和扫码连接步骤。",
+                    "打开安装引导", () -> showDesktopInstallGuide(false));
+        }
 
         String device = pairedServer == null
                 ? "尚未配对电脑"
@@ -845,6 +862,38 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         });
         if(BuildConfig.STORE_SUBMISSION)addMyActionCard(settingsContent,"APP核准（备案）信息",BuildConfig.APP_FILING_NUMBER.isEmpty()?"尚未取得备案号；此包为正式签名的提交准备版本。":"备案号："+BuildConfig.APP_FILING_NUMBER,
                 "备案查询",()->openProjectLink("https://beian.miit.gov.cn/"));
+    }
+
+    private void showDesktopInstallGuide(boolean firstLaunch) {
+        LinearLayout content = new LinearLayout(this);
+        var page = createMySubpage("安装电脑端", content, firstLaunch ? "稍后" : "返回");
+        addMyCard(content, "先准备 Windows 电脑",
+                "手机 App 通过电脑助手浏览和保存电脑里的游戏照片。选一个下载入口，把链接发到电脑，下载并打开 Windows 版 EXE。");
+        addMyActionCard(content, "夸克网盘", QUARK_DOWNLOADS_URL, "打开夸克网盘",
+                () -> openProjectLink(QUARK_DOWNLOADS_URL));
+        addMyActionCard(content, "百度网盘", DOWNLOADS_URL, "打开百度网盘",
+                () -> openProjectLink(DOWNLOADS_URL));
+        addMyActionCard(content, "GitHub Releases", UPDATES_URL, "打开 GitHub Releases",
+                () -> openProjectLink(UPDATES_URL));
+        addMyActionCard(content, "把链接发到电脑", "复制后可粘贴到微信文件传输助手或发给自己。",
+                "复制电脑端下载链接", () -> copyText("大喵相机助手 Windows 下载",
+                        "大喵相机助手 Windows 下载\n夸克网盘 " + QUARK_DOWNLOADS_URL
+                                + "\n百度网盘 " + DOWNLOADS_URL + "\nGitHub Releases " + UPDATES_URL));
+        addMyCard(content, "打开电脑助手后扫码",
+                "让电脑和手机连接同一个 Wi-Fi。电脑端打开「手机连接」并显示 Android 配对二维码，再用手机图库右上角的「电脑」扫码。");
+        if (firstLaunch) {
+            Button continueButton = button("进入图库");
+            continueButton.setMinHeight(dp(48));
+            continueButton.setOnClickListener(v -> navigation.dismiss(page));
+            content.addView(continueButton, new LinearLayout.LayoutParams(-1, -2));
+        }
+        navigation.push(page, () -> {
+            page.backdrop().close();
+            if (firstLaunch && connectionForeground && !isFinishing()) {
+                getPreferences(MODE_PRIVATE).edit().putBoolean(DESKTOP_GUIDE_SEEN, true).apply();
+                requestNearbyAndDiscover();
+            }
+        });
     }
 
     private void showCacheSettings(){
@@ -2388,10 +2437,16 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         // Snapshot UI-owned choices before worker access; each photo keeps its own rotation.
         Map<String, Integer> rotationsSnapshot = new LinkedHashMap<>(rotationByAssetId);
         LivePhotoProfile liveProfile = LivePhotoControls.selectedProfile(this);
+        boolean rotatesMotion = selected.stream().anyMatch(asset -> (asset.hasMotion() || asset.isVideo())
+            && rotationsSnapshot.getOrDefault(asset.assetId(), 0) != 0);
+        List<PhotoViewerPage> suspendedViewers = rotatesMotion ? new ArrayList<>(viewerConnections.keySet()) : List.of();
+        suspendedViewers.forEach(viewer -> viewer.setLiveExportInProgress(true));
         setBusy(true); saveButton.setEnabled(false); setStatus("正在保存 0 / " + selected.size());
         io.execute(() -> {
             int success = 0; int failure = 0; boolean savedMotion = false;
             String firstFailure = null;
+            boolean firstFailureIsRotation = false;
+            String videoCodecDiagnostic = null;
             List<AssetSummary> completed = new ArrayList<>();
             for (int i = 0; i < selected.size(); i++) {
                 if (Thread.currentThread().isInterrupted()) {
@@ -2400,12 +2455,12 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
                     break;
                 }
                 AssetSummary asset = selected.get(i);
+                int savedRotation = rotationsSnapshot.getOrDefault(asset.assetId(), 0);
                 int index = i + 1; main.post(() -> setStatus("正在保存 " + index + " / " + selected.size()));
                 main.post(()->saving.update("读取照片 · "+index+" / "+selected.size()+" 张",0,0));
                 try {
                     Uri savedUri;
                     String savedFormat;
-                    int savedRotation = rotationsSnapshot.getOrDefault(asset.assetId(), 0);
                     LivePhotoExporter.Result liveResult = null;
 
                     boolean standaloneVideo=asset.isVideo()||(asset.hasMotion()&&motionAsVideo);
@@ -2452,15 +2507,24 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
                     completed.add(asset);
                 } catch (Exception error) {
                     failure++;
-                    if (firstFailure == null) firstFailure = message(error);
+                    if (firstFailure == null) {
+                        firstFailure = message(error);
+                        firstFailureIsRotation = error instanceof LivePhotoRotation.Failure;
+                    }
+                    if (videoCodecDiagnostic == null && error instanceof LivePhotoRotation.Failure rotation) {
+                        videoCodecDiagnostic = rotation.videoCodecDiagnostic(savedRotation);
+                    }
                 }
                 main.post(()->saving.update("已处理照片",index,selected.size()));
             }
             int saved = success, failed = failure; boolean motion = savedMotion;
             String failureDetail = firstFailure;
+            boolean rotationFailure = firstFailureIsRotation;
+            String codecDiagnostic = videoCodecDiagnostic;
             main.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 saving.dismiss();if(photoSaveProgress==saving)photoSaveProgress=null;
+                suspendedViewers.forEach(viewer -> viewer.setLiveExportInProgress(false));
                 setBusy(false); saveButton.setEnabled(true);
                 applyCompletedSaves(completed, rotationsSnapshot, clearSelection);
                 updateSelection();
@@ -2469,8 +2533,19 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
                 String result = "已保存 " + saved + " 项" + (motionAsVideo?"（动态照片保存为视频）":"") + (failed > 0 ? "，失败 " + failed + " 项" : "");
                 if(videos&&saved>0)result+="。视频可在系统相册中查看";
                 if (motion && saved > 0) result += "。LIVE 封装已写出，原生相册播放需确认";
-                if (failureDetail != null) result += "。首个失败：" + failureDetail;
-                toast(result); renderConnectionStatus();
+                if (failureDetail != null) result = rotationFailure ? failureDetail + "。"+ result : result + "。首个失败：" + failureDetail;
+                if (codecDiagnostic != null) {
+                    String report = "大喵相机助手 " + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")\n"
+                        + android.os.Build.MODEL + " · Android API " + android.os.Build.VERSION.SDK_INT + "\n"
+                        + codecDiagnostic;
+                    new AlertDialog.Builder(this).setTitle("旋转保存失败")
+                        .setMessage(result + "\n\n" + report)
+                        .setNeutralButton("复制诊断", (dialog, which) -> copyText("旋转保存诊断", report))
+                        .setPositiveButton("关闭", null).show();
+                } else {
+                    toast(result);
+                }
+                renderConnectionStatus();
             });
         });
     }

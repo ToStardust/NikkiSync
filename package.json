@@ -14,7 +14,7 @@
   "scripts": {
     "test:decoded-metadata": "node --test --test-isolation=none packages/core/dist/test/decoded-metadata.test.js apps/pc-companion/dist/test/cached-decoded-metadata.test.js apps/pc-companion/dist/test/scanner-progress.test.js apps/pc-companion/dist/test/scanner-diagnostics.test.js tools/releases/source-privacy.test.mjs",
     "test:wechat-resume": "node --test --test-isolation=none tools/wechat-gallery/resume.test.mjs",
-    "test:wechat-connect": "npm run build && node --test --test-isolation=none tools/wechat-gallery/connection-diagnostics.test.mjs tools/wechat-gallery/resume.test.mjs tools/wechat-gallery/desktop.test.mjs",
+    "test:wechat-connect": "npm run build && node --test --test-isolation=none tools/wechat-gallery/connection-diagnostics.test.mjs tools/wechat-gallery/resume.test.mjs tools/wechat-gallery/desktop.test.mjs tools/wechat-gallery/shared-lan.test.mjs",
     "test:wechat-ui-alignment": "npm run build && node --test --test-isolation=none tools/wechat-gallery/consistency.test.mjs tools/wechat-gallery/profile.test.mjs tools/wechat-gallery/desktop.test.mjs tools/wechat-gallery/inspiration-ui.test.mjs tools/wechat-gallery/share-card.test.mjs",
     "test:wechat-deletion": "npm run build && node --test --test-isolation=none apps/pc-companion/dist/test/wechat-deletion.test.js tools/wechat-gallery/deletion.test.mjs tools/wechat-gallery/deletion-ui.test.mjs",
     "test:wechat-share-card": "node --test --test-isolation=none tools/wechat-gallery/share-card.test.mjs",

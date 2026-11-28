@@ -13,12 +13,8 @@ import app.nikkisync.mobile.model.Models.AssetSummary;
 import app.nikkisync.mobile.model.Models.MediaResource;
 import app.nikkisync.mobile.net.NikkiSyncClient;
 
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.security.DigestInputStream;
-import java.security.MessageDigest;
+import java.io.IOException;
 
-import app.nikkisync.mobile.util.Hex;
 import app.nikkisync.mobile.util.TaskProgress;
 
 import javax.net.ssl.HttpsURLConnection;
@@ -39,7 +35,8 @@ public final class OriginalSaver {
     public Uri save(Context context,NikkiSyncClient client,AssetSummary asset,int rotationDegrees,TaskProgress progress) throws Exception {
         progress.update("读取照片信息",0,0);
         int normalizedRotation = normalizeRotation(rotationDegrees);
-        AssetDetail detail = client.asset(asset.assetId());
+        AssetDetail detail = PhotoTransfer.withRetry(()->true,()->progress.update("重新读取照片信息",0,0),
+                retry->PhotoTransfer.network(()->client.asset(asset.assetId())));
         MediaResource original = detail.originalStill();
         if (original == null) throw new IllegalStateException("这张照片没有可保存的原始静态资源");
         if (normalizedRotation != 0 && !isJpeg(original.mimeType())) {
@@ -50,52 +47,13 @@ public final class OriginalSaver {
         boolean exported = isJpeg(original.mimeType()) && (attachExif || normalizedRotation != 0);
         var watermark=new app.nikkisync.mobile.storage.ExportWatermarkStore(context);
         String cameraName=attachExif?watermark.exifCameraName(detail.metadataJson()):null;
-        HttpsURLConnection connection = exported ? client.exportStill(asset.assetId(), original.resourceId(), attachExif, normalizedRotation,cameraName)
-                : client.resource(asset.assetId(), original.resourceId());
-        int status = connection.getResponseCode();
-        if (status != 200) { connection.disconnect(); throw new IllegalStateException(exported ? "照片导出失败，请确认电脑已更新 NikkiSync：HTTP " + status : "原图请求失败：HTTP " + status); }
-        if (exported && (!Integer.toString(normalizedRotation).equals(connection.getHeaderField("X-NikkiSync-Rotation"))
-                || !(attachExif ? "1" : "0").equals(connection.getHeaderField("X-NikkiSync-Exif"))
-                || !"jpeg-exif-v1".equals(connection.getHeaderField("X-NikkiSync-Export")))) {
-            connection.disconnect(); throw new SecurityException("电脑返回的照片导出选项不一致");
-        }
-        String expectedHash = connection.getHeaderField("X-NikkiSync-SHA256");
-        if (expectedHash == null || !expectedHash.matches("[0-9a-fA-F]{64}")) {
-            connection.disconnect();
-            throw new SecurityException("PC 未返回有效原图 SHA-256");
-        }
-
         ContentResolver resolver = context.getContentResolver();
-        ContentValues values = new ContentValues();
-        values.put(MediaStore.Images.Media.DISPLAY_NAME, original.fileName());
-        values.put(MediaStore.Images.Media.MIME_TYPE, original.mimeType());
-        values.put(MediaStore.Images.Media.RELATIVE_PATH, GallerySavePolicy.stillPath());
-        values.put(MediaStore.Images.Media.IS_PENDING, 1);
-        Uri uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
-        if (uri == null) throw new IllegalStateException("系统相册创建文件失败");
+        Uri uri=download(resolver,original,exported,attachExif,normalizedRotation,()->exported
+                ?client.exportStill(asset.assetId(),original.resourceId(),attachExif,normalizedRotation,cameraName)
+                :client.resource(asset.assetId(),original.resourceId()),progress);
 
         try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            long length=connection.getContentLengthLong();long completed=0;int last=-1;
-            progress.update("下载并写入原图",0,length);
-            try (InputStream raw = connection.getInputStream();
-                 DigestInputStream input = new DigestInputStream(raw, digest);
-                 OutputStream output = resolver.openOutputStream(uri, "w")) {
-                if (output == null) throw new IllegalStateException("系统相册无法写入文件");
-                byte[] buffer = new byte[128 * 1024]; int read;
-                while ((read = input.read(buffer)) >= 0) {
-                    if(Thread.currentThread().isInterrupted())throw new java.io.InterruptedIOException("保存已取消");
-                    output.write(buffer, 0, read);completed+=read;
-                    int percent=length>0?(int)Math.min(100,completed*100.0/length):-1;
-                    if(percent!=last){last=percent;progress.update("下载并写入原图",completed,length);}
-                }
-                output.flush();
-            }
-            String actualHash = Hex.lower(digest.digest());
             progress.update("校验原图并完成保存",0,0);
-            if (!actualHash.equalsIgnoreCase(expectedHash)) {
-                throw new SecurityException("原图 SHA-256 校验失败，已取消保存");
-            }
             if (!exported && normalizedRotation != 0) applyExifRotation(resolver, uri, normalizedRotation);
             if(attachExif&&isJpeg(original.mimeType())){
                 var localMetadata=PhotoExif.metadata(context,detail.metadataJson(),asset.capturedAt(),asset.gameVersion());
@@ -122,14 +80,53 @@ public final class OriginalSaver {
             ContentValues ready = new ContentValues();
             GallerySavePolicy.addDate(ready,savedAt);
             ready.put(MediaStore.Images.Media.IS_PENDING, 0);
-            if(resolver.update(uri, ready, null, null)!=1)throw new java.io.IOException("系统相册未完成照片发布");
+            if(resolver.update(uri, ready, null, null)!=1)throw new IOException("系统相册未完成照片发布");
             progress.update("保存完成",1,1);
             return uri;
         } catch (Exception error) {
-            resolver.delete(uri, null, null);
+            discardPending(resolver,uri,error);
             throw error;
-        } finally {
-            connection.disconnect();
+        }
+    }
+
+    static Uri download(ContentResolver resolver,MediaResource original,boolean exported,boolean attachExif,int rotation,
+                        PhotoTransfer.Request<HttpsURLConnection> request,TaskProgress progress) throws Exception {
+        Uri[] pending = {null};
+        var spec = exported ? new PhotoTransfer.Spec(null, -1, Long.MAX_VALUE, 0, true)
+                : PhotoTransfer.Spec.source(original);
+        try {
+            PhotoTransfer.download(request, spec, () -> true, "下载并写入原图", progress, connection -> {
+                if(exported&&(!Integer.toString(rotation).equals(connection.getHeaderField("X-NikkiSync-Rotation"))
+                        ||!(attachExif?"1":"0").equals(connection.getHeaderField("X-NikkiSync-Exif"))
+                        ||!"jpeg-exif-v1".equals(connection.getHeaderField("X-NikkiSync-Export"))))
+                    throw new SecurityException("电脑返回的照片导出选项不一致");
+            }, () -> {
+                if (pending[0] == null) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Images.Media.DISPLAY_NAME, original.fileName());
+                    values.put(MediaStore.Images.Media.MIME_TYPE, original.mimeType());
+                    values.put(MediaStore.Images.Media.RELATIVE_PATH, GallerySavePolicy.stillPath());
+                    values.put(MediaStore.Images.Media.IS_PENDING, 1);
+                    pending[0] = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                    if (pending[0] == null) throw new IOException("系统相册创建文件失败");
+                }
+                return resolver.openOutputStream(pending[0], "wt");
+            });
+            return pending[0];
+        } catch (Exception error) {
+            Exception failure = error instanceof PhotoTransfer.IntegrityFailure
+                    ? new SecurityException(error.getMessage(), error) : error;
+            if (pending[0] != null) discardPending(resolver, pending[0], failure);
+            throw failure;
+        }
+    }
+
+    private static void discardPending(ContentResolver resolver,Uri uri,Exception failure) throws Exception {
+        try{
+            if(resolver.delete(uri,null,null)!=1)throw new IOException("系统相册未清理本次保存的临时文件");
+        }catch(Exception cleanup){
+            cleanup.addSuppressed(failure);
+            throw cleanup;
         }
     }
 

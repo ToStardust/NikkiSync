@@ -2,6 +2,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text;
 using Microsoft.Win32.SafeHandles;
 
 namespace NikkiSync.WindowsShell.Services;
@@ -33,7 +34,7 @@ public static class RecycleOnly
             {
                 if(!SafeLocation(path))return false;
                 using var current=File.OpenHandle(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
-                return GetFileInformationByHandle(current,out var actual)&&actual.NumberOfLinks==1
+                return GetFileInformationByHandle(current,out var actual)
                     &&actual.VolumeSerialNumber==identity.VolumeSerialNumber&&actual.FileIndexHigh==identity.FileIndexHigh&&actual.FileIndexLow==identity.FileIndexLow
                     &&actual.FileSizeHigh==identity.FileSizeHigh&&actual.FileSizeLow==identity.FileSizeLow;
             }catch{return false;}
@@ -46,6 +47,61 @@ public static class RecycleOnly
         public uint VolumeSerialNumber,FileSizeHigh,FileSizeLow,NumberOfLinks,FileIndexHigh,FileIndexLow;
     }
     [DllImport("kernel32.dll",SetLastError=true)]private static extern bool GetFileInformationByHandle(SafeFileHandle handle,out FileIdentity information);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    private static extern bool GetVolumePathName(string file,StringBuilder volume,uint length);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    private static extern SafeFindHandle FindFirstFileNameW(string file,uint flags,ref uint length,StringBuilder name);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    private static extern bool FindNextFileNameW(SafeFindHandle handle,ref uint length,StringBuilder name);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    private static extern bool FindClose(IntPtr handle);
+    private sealed class SafeFindHandle:SafeHandleZeroOrMinusOneIsInvalid
+    {
+        public SafeFindHandle():base(true){}
+        protected override bool ReleaseHandle()=>FindClose(handle);
+    }
+
+    public static string[] FindHardLinks(string file)
+    {
+        if(!SafeLocation(file))throw new IOException("Unsafe location");
+        using var source=File.OpenHandle(file,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
+        if(!GetFileInformationByHandle(source,out var identity)||identity.NumberOfLinks<1||identity.NumberOfLinks>100)
+            throw new IOException("Cannot verify hard links");
+        var volume=new StringBuilder(32768);
+        if(!GetVolumePathName(file,volume,(uint)volume.Capacity))throw new IOException("Cannot find volume");
+        var name=new StringBuilder(32768);uint length=(uint)name.Capacity;
+        using var search=FindFirstFileNameW(file,0,ref length,name);
+        if(search.IsInvalid)throw new IOException("Cannot enumerate hard links");
+        var paths=new List<string>();
+        while(true)
+        {
+            string full=Path.GetFullPath(Path.Combine(volume.ToString(),name.ToString().TrimStart('\\')));
+            using var current=File.OpenHandle(full,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
+            if(!GetFileInformationByHandle(current,out var actual)||actual.VolumeSerialNumber!=identity.VolumeSerialNumber
+                ||actual.FileIndexHigh!=identity.FileIndexHigh||actual.FileIndexLow!=identity.FileIndexLow||actual.NumberOfLinks!=identity.NumberOfLinks)
+                throw new IOException("Hard link identity changed");
+            paths.Add(full);if(paths.Count>100)throw new IOException("Too many hard links");
+            name.Clear();length=(uint)name.Capacity;
+            if(FindNextFileNameW(search,ref length,name))continue;
+            if(Marshal.GetLastWin32Error()!=38)throw new IOException("Cannot enumerate hard links");
+            break;
+        }
+        if(!GetFileInformationByHandle(source,out var finalIdentity)||finalIdentity.NumberOfLinks!=identity.NumberOfLinks
+            ||paths.Count!=identity.NumberOfLinks||paths.Distinct(StringComparer.OrdinalIgnoreCase).Count()!=paths.Count)
+            throw new IOException("Hard links changed");
+        return paths.ToArray();
+    }
+
+    public static int WriteHardLinks(string file,string output)
+    {
+        try
+        {
+            if(!Path.IsPathFullyQualified(output)||File.Exists(output)||!SafeLocation(Path.GetDirectoryName(output)!))return 2;
+            using var result=new FileStream(output,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+            JsonSerializer.Serialize(result,new{paths=FindHardLinks(file)});return 0;
+        }
+        catch{return 5;}
+    }
     public static VerifiedFile? OpenVerified(string file,string hash,long size)
     {
         FileStream? stream=null;
@@ -54,7 +110,7 @@ public static class RecycleOnly
             if(!ValidBatch([new(file,hash,size)])||!SafeLocation(file))return null;
             // Deny writes while allowing Shell to move the same file into the Recycle Bin.
             stream=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
-            if(stream.Length!=size||!GetFileInformationByHandle(stream.SafeFileHandle,out var identity)||identity.NumberOfLinks!=1
+            if(stream.Length!=size||!GetFileInformationByHandle(stream.SafeFileHandle,out var identity)
                 ||!Convert.ToHexString(SHA256.HashData(stream)).Equals(hash,StringComparison.OrdinalIgnoreCase)){stream.Dispose();return null;}
             var result=new VerifiedFile(file,stream,identity);stream=null;return result;
         }

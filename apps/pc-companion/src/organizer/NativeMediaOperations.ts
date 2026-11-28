@@ -27,6 +27,18 @@ export async function recycleMany(files:FilePlan[]):Promise<FileResult[]>{
     return value.items
   })
 }
+export async function hardLinksFor(file:string):Promise<string[]>{
+  return task(async directory=>{
+    const result=path.join(directory,'result.json')
+    await run(helper(),['--hardlink-paths',file,result],{windowsHide:true,timeout:20000,maxBuffer:65536})
+    const info=await lstat(result);if(!info.isFile()||info.isSymbolicLink()||info.size>4*1024*1024)throw new Error('invalid_hard_links')
+    const value=JSON.parse(await readFile(result,'utf8')) as {paths:unknown}
+    if(!Array.isArray(value.paths)||!value.paths.length||value.paths.length>100||value.paths.some(item=>typeof item!=='string'||!path.isAbsolute(item)))throw new Error('invalid_hard_links')
+    const paths=value.paths as string[]
+    if(new Set(paths.map(item=>path.resolve(item).toLowerCase())).size!==paths.length||!paths.some(item=>path.resolve(item).toLowerCase()===path.resolve(file).toLowerCase()))throw new Error('invalid_hard_links')
+    return paths
+  })
+}
 let previewsActive=0
 const previewWaiters:Array<()=>void>=[]
 export async function nativePreview(file:FilePlan):Promise<Uint8Array>{

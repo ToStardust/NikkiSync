@@ -49,7 +49,6 @@ public partial class MainWindow : Window
     private int? _lastNetworkRepairCode;
     private string? _lastNetworkRepairOperation;
     private string? _lastNetworkRepairState;
-    private const string IconFeedUrl = "https://cnb.cool/nikkisync/icon-packs/-/releases/download/icons-update/MomoCamera-Icons-catalog.json";
 
     public MainWindow(int desktopPort = 28950, string? verificationDirectory = null, bool autoProgramUpdates = true)
     {
@@ -520,37 +519,50 @@ public partial class MainWindow : Window
     }
     private void ReplyNetworkAuthorization(bool busy,string message) => ControlPage.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new {type="networkAuthorization",busy,message,authorized=_networkRuleAuthorized,canRevoke=_networkRuleOwned}));
 
-    private async Task<NetworkAuthorizationPlan> GetNetworkAuthorizationPlanAsync()
-        =>(await GetNetworkConflictTargetAsync()).Plan;
-
-    private async Task<(NetworkAuthorizationPlan Plan,string Host)> GetNetworkConflictTargetAsync()
+    private async Task<(NetworkAuthorizationPlan Plan, string Host, bool IncludeMiniProgram)> GetNetworkConflictTargetAsync()
     {
         if(_runtimeDirectory is null || _controlOrigin is null) throw new InvalidOperationException();
         using var http=new System.Net.Http.HttpClient(new System.Net.Http.HttpClientHandler{UseProxy=false,AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(3)};
         using var status=JsonDocument.Parse(await http.GetStringAsync(new Uri(_controlOrigin,"/api/status")));
         if(status.RootElement.GetProperty("service").GetString()!="ready") throw new InvalidOperationException();
-        return (NetworkAuthorizationPlan.Create(Path.Combine(_runtimeDirectory,"runtime","NikkiSync-PC-service.exe"),status.RootElement.GetProperty("port").GetInt32()),status.RootElement.GetProperty("host").GetString()??"");
+        var appPort = status.RootElement.GetProperty("port").GetInt32();
+        var includeMiniProgram = false;
+        if (status.RootElement.TryGetProperty("miniProgramPort", out var miniProgram))
+        {
+            if (!miniProgram.TryGetInt32(out var port) || (port != appPort && port != NetworkAuthorizationPlan.MiniProgramPort(appPort)))
+                throw new InvalidDataException("Unexpected Mini Program port.");
+            includeMiniProgram = port != appPort;
+        }
+        return (NetworkAuthorizationPlan.Create(Path.Combine(_runtimeDirectory, "runtime", "NikkiSync-PC-service.exe"), appPort),
+            status.RootElement.GetProperty("host").GetString() ?? "", includeMiniProgram);
     }
 
-    private async Task RefreshNetworkAuthorizationAsync()
+    private async Task RefreshNetworkAuthorizationAsync(string? feedback = null)
     {
         if(_verificationDirectory is not null || _networkAuthorizationBusy) return;
         var revision=_networkAuthorizationRevision;
         try
         {
-            var plan=await GetNetworkAuthorizationPlanAsync();
-            var state=await Task.Run(()=>NetworkAuthorization.ReadRulePresence(plan));
+            var target = await GetNetworkConflictTargetAsync();
+            var state = await Task.Run(() =>
+            {
+                var app = NetworkAuthorization.ReadRulePresence(target.Plan);
+                var mini = target.IncludeMiniProgram ? NetworkAuthorization.ReadRulePresence(target.Plan.ForMiniProgram()) : null;
+                return (Owned: app?.Owned == true || mini?.Owned == true,
+                    Authorized: app is { Owned: true, Matches: true } &&
+                        (!target.IncludeMiniProgram || mini is { Owned: true, Matches: true }));
+            });
             if(_startupCancellation.IsCancellationRequested || _networkAuthorizationBusy || revision!=_networkAuthorizationRevision) return;
-            _networkRuleOwned=state?.Owned==true;
-            _networkRuleAuthorized=_networkRuleOwned&&state?.Matches==true;
-            ReplyNetworkAuthorization(false,_networkRuleAuthorized
+            _networkRuleOwned=state.Owned;
+            _networkRuleAuthorized=state.Authorized;
+            ReplyNetworkAuthorization(false,feedback ?? (_networkRuleAuthorized
                 ?"已检测到本助手添加的本地网络权限。若仍连接失败，请反馈诊断报告；已有权限不等于网络必然可达。"
-                :"这是可选的连接排障功能，已能正常连接时无需操作。连接失败时可点击授权本地网络访问。");
+                :"这是可选的连接排障功能，已能正常连接时无需操作。连接失败时可点击授权本地网络访问。"));
         }
         catch
         {
             if(!_startupCancellation.IsCancellationRequested && !_networkAuthorizationBusy && revision==_networkAuthorizationRevision)
-                ReplyNetworkAuthorization(false,"暂时无法读取网络授权状态。已正常连接时无需操作；连接失败时仍可点击尝试授权。");
+                ReplyNetworkAuthorization(false,feedback ?? "暂时无法读取网络授权状态。已正常连接时无需操作；连接失败时仍可点击尝试授权。");
         }
     }
 
@@ -566,9 +578,10 @@ public partial class MainWindow : Window
         var stage="STATUS";
         try
         {
-            var plan=await GetNetworkAuthorizationPlanAsync();
+            var target = await GetNetworkConflictTargetAsync();
             stage="LAUNCH";
-            using var helper=Process.Start(NetworkAuthorization.CreateElevationStartInfo(Environment.ProcessPath ?? throw new InvalidOperationException(),plan,remove))
+            using var helper=Process.Start(NetworkAuthorization.CreateElevationStartInfo(Environment.ProcessPath ?? throw new InvalidOperationException(),
+                target.Plan, remove, target.IncludeMiniProgram))
                 ?? throw new InvalidOperationException();
             stage="WAIT";
             await helper.WaitForExitAsync();
@@ -582,7 +595,7 @@ public partial class MainWindow : Window
         finally
         {
             _networkAuthorizationBusy=false;
-            if(!_startupCancellation.IsCancellationRequested) ReplyNetworkAuthorization(false,feedback);
+            if(!_startupCancellation.IsCancellationRequested) await RefreshNetworkAuthorizationAsync(feedback);
             _=RefreshNetworkConflictsAsync();
         }
     }
@@ -595,10 +608,13 @@ public partial class MainWindow : Window
         try
         {
             var target=await GetNetworkConflictTargetAsync();
-            var state=await Task.Run(()=>WindowsNetworkConflict.Inspect(target.Plan,target.Host));
+            var state=await Task.Run(()=>WindowsNetworkConflict.Inspect(target.Plan,target.Host,target.IncludeMiniProgram));
             if(_networkAuthorizationBusy||revision!=_networkAuthorizationRevision||_startupCancellation.IsCancellationRequested)return;
             var profile=state.Profile switch{2=>"专用",4=>"公用",1=>"域网络",_=>"未知"};
-            var text=state.Profile is 2 or 4?$"当前连接使用{profile}网络。检测到 {state.Conflicts} 条当前后台的冲突阻止，其中 {state.Repairable} 条可自动处理。":"无法确认当前连接的网络类型，或这是受管理的域网络；未修改规则，请重新检查或反馈诊断报告。";
+            var ports = target.IncludeMiniProgram
+                ? $"（安卓 App {target.Plan.Port}、微信小程序 {NetworkAuthorizationPlan.MiniProgramPort(target.Plan.Port)}）"
+                : "";
+            var text=state.Profile is 2 or 4?$"当前连接使用{profile}网络{ports}。检测到 {state.Conflicts} 条当前后台的冲突阻止，其中 {state.Repairable} 条可自动处理。":"无法确认当前连接的网络类型，或这是受管理的域网络；未修改规则，请重新检查或反馈诊断报告。";
             if(state.Profile is 2 or 4&&!state.PolicyAllowsChange)text+=" 电脑安全策略限制修改，请联系管理员。";
             ReplyNetworkConflicts(false,prefix+(prefix.Length>0?" ":"")+text,state.Profile is 2 or 4&&state.PolicyAllowsChange);
         }
@@ -616,7 +632,8 @@ public partial class MainWindow : Window
         try
         {
             var target=await GetNetworkConflictTargetAsync();
-            using var helper=Process.Start(WindowsNetworkConflict.Elevation(Environment.ProcessPath??throw new InvalidOperationException(),target.Plan,target.Host,restore))??throw new InvalidOperationException();
+            using var helper=Process.Start(WindowsNetworkConflict.Elevation(Environment.ProcessPath??throw new InvalidOperationException(),
+                target.Plan, target.Host, restore, target.IncludeMiniProgram))??throw new InvalidOperationException();
             await helper.WaitForExitAsync();_lastNetworkRepairCode=helper.ExitCode;_lastNetworkRepairState="completed";feedback=WindowsNetworkConflict.ResultMessage(helper.ExitCode);
         }
         catch(System.ComponentModel.Win32Exception error) when(error.NativeErrorCode==1223){_lastNetworkRepairState="cancelled";_lastNetworkRepairCode=1223;feedback="已取消 Windows 授权，冲突规则未修改。需要时可再次点击。";}
@@ -666,7 +683,7 @@ public partial class MainWindow : Window
             using var http = new UpdateHttp();
             var updater = new IconPackUpdater(RuntimePayload.UserDirectory, DesktopRelease.ReadPublicKey(),
                 (url, limit, token) => http.GetBytesAsync(new Uri(url), limit, token));
-            bool ready = await Task.Run(() => updater.CheckWithRetryAsync(IconFeedUrl, _startupCancellation.Token), _startupCancellation.Token);
+            bool ready = await Task.Run(() => updater.CheckWithRetryAsync(DesktopRelease.DefaultIconCatalogUrl, _startupCancellation.Token), _startupCancellation.Token);
             if (ready && !_startupCancellation.IsCancellationRequested)
             {
                 while ((_serviceRestartBusy || _diagnosticExportBusy || _startupInProgress)
@@ -689,7 +706,7 @@ public partial class MainWindow : Window
                 timeout.CancelAfter(TimeSpan.FromSeconds(35));
                 using var http = new UpdateHttp();
                 _availableUpdate = await new DesktopUpdateSource(http, DesktopRelease.CreateVerifier(), DesktopRelease.Build)
-                    .CheckAsync(UpdateWindow.ReadSource() ?? DesktopRelease.DefaultManifestUrl, timeout.Token);
+                    .CheckConfiguredAsync(UpdateWindow.ReadSource(), timeout.Token);
                 if (!_startupCancellation.IsCancellationRequested) ReplyPackageInfo();
                 if (!_autoProgramUpdates || _availableUpdate is null || UpdateInstaller.HasFailedAutomaticBuild(_availableUpdate.Manifest.Build)) return;
                 string candidate;

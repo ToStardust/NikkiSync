@@ -21,9 +21,16 @@ import java.security.PublicKey;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
+import java.util.regex.Pattern;
 
 /** Trust the bundled update key first, then the signed size, digest and Android package identity. */
 public final class AndroidUpdateClient {
+    static final URI PRIMARY_FEED=URI.create(
+            "https://raw.githubusercontent.com/ToStardust/NikkiSync/update-channel/android/MomoCamera-Android-update.json");
+    private static final String GITHUB_RELEASES="https://github.com/ToStardust/NikkiSync/releases/download/";
+    private static final String CNB_RELEASES="https://cnb.cool/nikkisync/icon-packs/-/releases/download/";
+    private static final URI CNB_FEED=URI.create(CNB_RELEASES+"android-update-test/MomoCamera-Android-update.json");
+    private static final Pattern RELEASE_FILE=Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*");
     private static final long MAX_APK_BYTES=200L*1024*1024;
     private static final int MAX_FEED_BYTES=32*1024;
     private final PublicKey key;
@@ -34,6 +41,10 @@ public final class AndroidUpdateClient {
         public VerificationException(){super("Update verification failed");}
     }
     public static final class FeedUnavailableException extends IOException {}
+    private static final class DownloadUnavailableException extends IOException {
+        DownloadUnavailableException(String message){super(message);}
+        DownloadUnavailableException(IOException cause){super("APK connection interrupted",cause);}
+    }
     interface Transport {Response open(URI uri,long offset)throws IOException;}
     interface Response extends AutoCloseable {
         int status();
@@ -56,6 +67,16 @@ public final class AndroidUpdateClient {
     }
 
     public Release check(URI feed,String appId,long installedCode)throws IOException {
+        try {
+            return checkFeed(feed,appId,installedCode);
+        }catch(IOException failure){
+            if(!PRIMARY_FEED.equals(feed)||failure instanceof VerificationException
+                    ||Thread.currentThread().isInterrupted())throw failure;
+            return checkFeed(CNB_FEED,appId,installedCode);
+        }
+    }
+
+    private Release checkFeed(URI feed,String appId,long installedCode)throws IOException {
         requireHttps(feed);
         if(feed.getRawQuery()!=null)throw new VerificationException();
         byte[] json=fetch(feed,MAX_FEED_BYTES);
@@ -91,7 +112,15 @@ public final class AndroidUpdateClient {
             try {
                 long offset=part.length();
                 if(offset>release.size()){Files.delete(part.toPath());offset=0;}
-                if(offset<release.size())fetchApk(release,part,offset,progress);
+                if(offset<release.size()){
+                    try {
+                        fetchApk(release.apk(),release,part,offset,progress);
+                    }catch(DownloadUnavailableException unavailable){
+                        URI mirror=artifactMirror(release.apk());
+                        if(mirror==null||Thread.currentThread().isInterrupted())throw unavailable;
+                        if(part.length()<release.size())fetchApk(mirror,release,part,part.length(),progress);
+                    }
+                }
                 verify(part,release,verifier);
                 Files.createDirectories(apk.getParentFile().toPath());
                 Files.move(part.toPath(),apk.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
@@ -103,25 +132,44 @@ public final class AndroidUpdateClient {
         }
     }
 
-    private void fetchApk(Release release,File part,long offset,Progress progress)throws IOException {
-        try(Response response=transport.open(release.apk(),offset)){
+    private static URI artifactMirror(URI apk){
+        String url=apk.toString();
+        if(!url.startsWith(GITHUB_RELEASES))return null;
+        String path=url.substring(GITHUB_RELEASES.length());
+        return RELEASE_FILE.matcher(path).matches()?URI.create(CNB_RELEASES+path):null;
+    }
+
+    private void fetchApk(URI url,Release release,File part,long offset,Progress progress)throws IOException {
+        Response connection;
+        try{connection=transport.open(url,offset);}
+        catch(VerificationException invalid){throw invalid;}
+        catch(IOException failure){throw new DownloadUnavailableException(failure);}
+        try(Response response=connection){
             if(response.status()==200)offset=0;
             else if(response.status()==206){
                 String expected="bytes "+offset+"-"+(release.size()-1)+"/"+release.size();
                 if(!expected.equals(response.header("Content-Range")))throw new VerificationException();
-            }else throw new IOException("APK download unavailable");
+            }else throw new DownloadUnavailableException("APK download unavailable");
             long received=offset;
-            try(InputStream input=response.body();FileOutputStream output=new FileOutputStream(part,offset>0)){
+            InputStream body;
+            try{body=response.body();}
+            catch(VerificationException invalid){throw invalid;}
+            catch(IOException failure){throw new DownloadUnavailableException(failure);}
+            try(InputStream input=body;FileOutputStream output=new FileOutputStream(part,offset>0)){
                 byte[] buffer=new byte[64*1024];
-                for(int count;(count=input.read(buffer))!=-1;){
+                while(true){
                     if(Thread.currentThread().isInterrupted())throw new java.io.InterruptedIOException();
+                    int count;
+                    try{count=input.read(buffer);}
+                    catch(IOException failure){throw new DownloadUnavailableException(failure);}
+                    if(count==-1)break;
                     received+=count;
                     if(received>release.size())throw new VerificationException();
                     output.write(buffer,0,count);
                     progress.received(received,release.size());
                 }
             }
-            if(received!=release.size())throw new IOException("APK download interrupted");
+            if(received!=release.size())throw new DownloadUnavailableException("APK download interrupted");
         }
     }
 
@@ -173,7 +221,7 @@ public final class AndroidUpdateClient {
         for(int hops=0;hops<=5;hops++){
             requireHttps(uri);
             HttpsURLConnection connection=(HttpsURLConnection)uri.toURL().openConnection();
-            connection.setConnectTimeout(12000);connection.setReadTimeout(20000);
+            connection.setConnectTimeout(10000);connection.setReadTimeout(10000);
             connection.setInstanceFollowRedirects(false);
             connection.setRequestProperty("Accept-Encoding","identity");
             if(offset>0)connection.setRequestProperty("Range","bytes="+offset+"-");

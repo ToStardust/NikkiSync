@@ -23,6 +23,10 @@ public partial class App : System.Windows.Application
         {
             Shutdown(e.Args.Length==3?RecycleOnly.RunBatch(e.Args[1],e.Args[2]):3);return;
         }
+        if(e.Args.Length>0&&e.Args[0]=="--hardlink-paths")
+        {
+            Shutdown(e.Args.Length==3?RecycleOnly.WriteHardLinks(e.Args[1],e.Args[2]):3);return;
+        }
         if(e.Args.Length>0&&e.Args[0]=="--organizer-preview")
         {
             Shutdown(e.Args.Length==3?OrganizerPreview.Run(e.Args[1],e.Args[2]):3);return;
@@ -33,12 +37,19 @@ public partial class App : System.Windows.Application
         }
           if(e.Args.Length>0&&e.Args[0]=="--repair-network")
           {
-              Shutdown(e.Args.Length==5?WindowsNetworkConflict.RunHelper(e.Args[1],e.Args[2],e.Args[3],e.Args[4]):3);return;
+              var includeMiniProgram = e.Args.Length == 6 && e.Args[5] == NetworkAuthorization.IncludeMiniProgramArgument;
+              Shutdown(e.Args.Length == 5 || includeMiniProgram
+                  ? WindowsNetworkConflict.RunHelper(e.Args[1], e.Args[2], e.Args[3], e.Args[4], includeMiniProgram)
+                  : 3);
+              return;
           }
         if(e.Args.Length>0 && e.Args[0]=="--authorize-network")
         {
             // The elevated short-lived helper never starts the UI, scanner, updater or single-instance activation.
-            var result=e.Args.Length==4?NetworkAuthorization.RunHelper(e.Args[1],e.Args[2],e.Args[3]):3;
+            var includeMiniProgram = e.Args.Length == 5 && e.Args[4] == NetworkAuthorization.IncludeMiniProgramArgument;
+            var result = e.Args.Length == 4 || includeMiniProgram
+                ? NetworkAuthorization.RunHelper(e.Args[1], e.Args[2], e.Args[3], includeMiniProgram)
+                : 3;
             Shutdown(result);return;
         }
         if (e.Args.Length == 2 && e.Args[0] == "--release-info")

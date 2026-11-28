@@ -11,9 +11,11 @@ namespace NikkiSync.WindowsShell.Services;
 
 public static class DesktopRelease
 {
+    private const string UpdateChannelRoot = "https://raw.githubusercontent.com/ToStardust/NikkiSync/update-channel";
     public const string ManifestName = "MomoCamera-Windows-update.json";
     public const string SignatureName = ManifestName + ".sig";
-    public const string DefaultManifestUrl = "https://cnb.cool/nikkisync/icon-packs/-/releases/download/windows-update/MomoCamera-Windows-update.json";
+    public const string DefaultManifestUrl = UpdateChannelRoot + "/windows/" + ManifestName;
+    public const string DefaultIconCatalogUrl = UpdateChannelRoot + "/icons/MomoCamera-Icons-catalog.json";
     public const string ReleasesUrl = "https://github.com/ToStardust/NikkiSync/releases";
     public const string DownloadsUrl = "https://pan.baidu.com/s/5bb_o2A8iJ2MR4f_hRBlPCw";
     public const string QuarkDownloadsUrl = "https://pan.quark.cn/s/3d5a764a196c";
@@ -78,12 +80,14 @@ public sealed class UpdateHttp : IDisposable
     }
     public async Task<HttpResponseMessage> OpenAsync(Uri url, CancellationToken ct, long? offset = null)
     {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(UpdateMirrors.NetworkTimeout);
         for (var hop = 0; hop < 6; hop++)
         {
             RequireHttps(url);
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             if (offset is > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
-            var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             if ((int)response.StatusCode is >= 300 and < 400)
             {
                 var location = response.Headers.Location; response.Dispose();
@@ -99,24 +103,45 @@ public sealed class UpdateHttp : IDisposable
     {
         using var response = await OpenAsync(url, ct);
         if (response.Content.Headers.ContentLength > limit) throw new InvalidDataException("更新响应超过大小限制。");
-        await using var source = await response.Content.ReadAsStreamAsync(ct);
+        await using var source = await OpenBodyAsync(response, ct);
         using var output = new MemoryStream(); var buffer = new byte[8192]; int n;
-        while ((n = await source.ReadAsync(buffer, ct)) > 0)
+        while ((n = await ReadBodyAsync(source, buffer, ct)) > 0)
         { if (output.Length + n > limit) throw new InvalidDataException("更新响应超过大小限制。"); output.Write(buffer, 0, n); }
+        if (response.Content.Headers.ContentLength is long length && length != output.Length)
+            throw new HttpIOException(HttpRequestError.ResponseEnded, "更新响应提前结束。");
         return output.ToArray();
+    }
+
+    internal static async Task<Stream> OpenBodyAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(UpdateMirrors.NetworkTimeout);
+        try { return await response.Content.ReadAsStreamAsync(timeout.Token); }
+        catch (IOException error) { throw new HttpIOException(HttpRequestError.ResponseEnded, "更新连接中断。", error); }
+    }
+
+    internal static async ValueTask<int> ReadBodyAsync(Stream source, Memory<byte> buffer, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(UpdateMirrors.NetworkTimeout);
+        try { return await source.ReadAsync(buffer, timeout.Token); }
+        catch (IOException error) { throw new HttpIOException(HttpRequestError.ResponseEnded, "更新连接中断。", error); }
     }
     public void Dispose() => _client.Dispose();
 }
 
 public sealed class DesktopUpdateSource(UpdateHttp http, UpdateVerifier verifier, long currentBuild)
 {
+    public Task<VerifiedUpdate?> CheckConfiguredAsync(string? configured, CancellationToken ct) =>
+        CheckAsync(UpdateMirrors.WindowsManifestFor(configured), ct);
+
     public async Task<VerifiedUpdate?> CheckAsync(string? manifestUrl, CancellationToken ct)
     {
         if (!string.IsNullOrWhiteSpace(manifestUrl))
         {
-            var url = new Uri(manifestUrl); UpdateHttp.RequireHttps(url);
-            var signatureUrl = new Uri(url.GetLeftPart(UriPartial.Path) + ".sig" + url.Query);
-            return await ReadAsync(url, signatureUrl, ct);
+            var (bytes, signature) = await UpdateMirrors.ReadSignedAsync(manifestUrl, 65536,
+                (url, limit, token) => http.GetBytesAsync(new Uri(url), limit, token), ct);
+            return Verify(bytes, signature);
         }
         var releases = await http.GetBytesAsync(new Uri("https://api.github.com/repos/ToStardust/NikkiSync/releases?per_page=20"), 1048576, ct);
         using var json = JsonDocument.Parse(releases);
@@ -142,6 +167,11 @@ public sealed class DesktopUpdateSource(UpdateHttp http, UpdateVerifier verifier
     {
         var bytes = await http.GetBytesAsync(url, 65536, ct);
         var signature = await http.GetBytesAsync(signatureUrl, 1024, ct);
+        return Verify(bytes, signature);
+    }
+
+    private VerifiedUpdate? Verify(byte[] bytes, byte[] signature)
+    {
         // Validate old releases as well; untrusted version fields never decide trust.
         var manifest = verifier.Verify(bytes, signature, 0);
         return manifest.Build > currentBuild ? new(manifest, bytes, signature) : null;
@@ -210,45 +240,55 @@ public sealed class UpdateDownloader(UpdateHttp http, string root, string? curre
             UpdateFiles.RejectLinks(root);
             var partial = Path.Combine(root, "partial-" + hash.ToUpperInvariant() + ".part");
             UpdateFiles.RejectLinks(partial);
-            var offset = File.Exists(partial) ? new FileInfo(partial).Length : 0;
-            if (offset > size) { File.Delete(partial); offset = 0; }
-            if (offset < size)
+            string downloaded = await UpdateMirrors.DownloadAsync(url, UpdateMirrors.ArtifactMirror(url),
+                (address, token) => DownloadPartialAsync(address, partial, size, progress, token), ct);
+            if (!UpdateFiles.Hash(downloaded).Equals(hash, StringComparison.OrdinalIgnoreCase))
             {
-                using var response = await http.OpenAsync(new Uri(url), ct, offset);
-                if (offset > 0 && response.StatusCode == HttpStatusCode.OK) { File.Delete(partial); offset = 0; }
-                else if (offset > 0 && (response.StatusCode != HttpStatusCode.PartialContent
-                    || response.Content.Headers.ContentRange?.From != offset
-                    || response.Content.Headers.ContentRange?.Length != size))
-                    throw new InvalidDataException("续传响应范围不正确。");
-                else if (offset == 0 && response.StatusCode != HttpStatusCode.OK)
-                    throw new InvalidDataException("更新下载响应无效。");
-                if (response.Content.Headers.ContentLength is long length && length != size - offset)
-                    throw new InvalidDataException("下载文件大小不匹配。");
-                await using var source = await response.Content.ReadAsStreamAsync(ct);
-                await using var output = new FileStream(partial, offset == 0 ? FileMode.Create : FileMode.Open,
-                    FileAccess.Write, FileShare.None, 65536, true);
-                output.Position = offset;
-                var buffer = new byte[65536]; var total = offset; int count;
-                progress?.Report((double)total / size);
-                while ((count = await source.ReadAsync(buffer, ct)) > 0)
-                {
-                    total += count;
-                    if (total > size) throw new InvalidDataException("下载文件超过预期大小。");
-                    await output.WriteAsync(buffer.AsMemory(0, count), ct);
-                    progress?.Report((double)total / size);
-                }
-                await output.FlushAsync(ct);
-                if (total != size) throw new IOException("下载中断，已保留进度供下次续传。");
-            }
-            if (!UpdateFiles.Hash(partial).Equals(hash, StringComparison.OrdinalIgnoreCase))
-            {
-                File.Delete(partial);
+                File.Delete(downloaded);
                 throw new InvalidDataException("下载文件校验失败。");
             }
-            File.Move(partial, destination);
+            File.Move(downloaded, destination);
             progress?.Report(1);
         }
         finally { DownloadGate.Release(); }
+    }
+
+    private async Task<string> DownloadPartialAsync(string url, string partial, long size,
+        IProgress<double>? progress, CancellationToken ct)
+    {
+        long offset = File.Exists(partial) ? new FileInfo(partial).Length : 0;
+        if (offset == size) return partial;
+        if (offset > size) { File.Delete(partial); offset = 0; }
+
+        using var response = await http.OpenAsync(new Uri(url), ct, offset);
+        var range = response.Content.Headers.ContentRange;
+        if (offset > 0 && response.StatusCode == HttpStatusCode.OK) offset = 0;
+        else if (offset > 0 && (response.StatusCode != HttpStatusCode.PartialContent
+            || range is null || !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase)
+            || range.From != offset || range.To != size - 1 || range.Length != size))
+            throw new InvalidDataException("续传响应范围不正确。");
+        else if (offset == 0 && response.StatusCode != HttpStatusCode.OK)
+            throw new InvalidDataException("更新下载响应无效。");
+        if (response.Content.Headers.ContentLength is long length && length != size - offset)
+            throw new InvalidDataException("下载文件大小不匹配。");
+        await using var source = await UpdateHttp.OpenBodyAsync(response, ct);
+        await using var output = new FileStream(partial, offset == 0 ? FileMode.Create : FileMode.Open,
+            FileAccess.Write, FileShare.None, 65536, true);
+        output.Position = offset;
+        var buffer = new byte[65536];
+        long total = offset;
+        progress?.Report((double)total / size);
+        int count;
+        while ((count = await UpdateHttp.ReadBodyAsync(source, buffer, ct)) > 0)
+        {
+            total += count;
+            if (total > size) throw new InvalidDataException("下载文件超过预期大小。");
+            await output.WriteAsync(buffer.AsMemory(0, count), ct);
+            progress?.Report((double)total / size);
+        }
+        await output.FlushAsync(ct);
+        if (total != size) throw new HttpIOException(HttpRequestError.ResponseEnded, "下载中断，已保留进度供下次续传。");
+        return partial;
     }
 }
 

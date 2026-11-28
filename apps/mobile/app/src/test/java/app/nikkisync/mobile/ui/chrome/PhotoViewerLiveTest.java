@@ -55,6 +55,31 @@ public class PhotoViewerLiveTest {
         activity.nav.push(new FrameLayout(activity));idle();assertFalse(engine.playing);assertEquals(0,playback.surface().getAlpha(),0);
         activity.nav.commit();idle();assertTrue(engine.playing);
     }
+    @Test public void repeatedExportsReleasePreviewAndDeferReopeningUntilUncovered(){
+        for(int i=0;i<2;i++){
+            var previousEngine=engine;
+            var earlierLoad=callback;
+            var overlay=new FrameLayout(activity);
+            activity.nav.push(overlay);idle();
+            assertFalse(previousEngine.closed);
+            page.setLiveExportInProgress(true);
+            assertTrue(previousEngine.closed);
+
+            activity.nav.dismiss(overlay);idle();
+            assertSame(earlierLoad,callback);
+            assertEquals(0,playback.surface().getAlpha(),0);
+
+            page.setLiveExportInProgress(false);
+            assertNotSame(earlierLoad,callback);
+            callback.ready(new MotionPreviewLoader.Video(){
+                public File file(){return new File("test.mp4");}
+                public void close(){}
+            });
+            engine.events.firstFrame();
+            assertNotSame(previousEngine,engine);
+            assertTrue(engine.playing);
+        }
+    }
     @Test public void movieWaitsForACoverSoASwipeAlwaysHasAPhotoToReturnTo(){
         page.preparePhoto(null);content();image.setImageDrawable(null);page.show();
         MotionPreviewLoader.Callback[] waiting={null};

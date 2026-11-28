@@ -9,7 +9,9 @@ import { ScanReconciler } from './ScanReconciler.js'
 import { ScanProgressTracker } from './ScanProgressTracker.js'
 import {idFor} from './ExtraScanDirectories.js'
 import {isNativePhotoSource} from './NativePhotoLayout.js'
-import type { ExtraScanRoot, ScannerConfig, ScannerMetrics, ScannerStatus, ScanResult } from './types.js'
+import type { DiscoveredResource, ExtraScanRoot, ScannerConfig, ScannerMetrics, ScannerStatus, ScanResult } from './types.js'
+
+const inScreenShot = (file: string): boolean => /[/\\]ScreenShot[/\\]/i.test(file)
 
 export class ScannerService {
   private status: ScannerStatus = 'stopped'; private installation?: Awaited<ReturnType<ScannerDiscovery['discover']>>
@@ -22,17 +24,26 @@ export class ScannerService {
   private refreshing:Promise<void>|undefined
   private stopping=false
   private extraDirectories:ExtraScanRoot[]=[]
-  private nativeImages=new Map<string,string>()
+  private nativeImages=new Map<string,{imageHash:string;sha256:string}>()
   private exportImages=new Map<string,{path:string;size:number;sha256:string;imageHash:string}>()
   private exportsByImage=new Map<string,Array<{path:string;size:number;sha256:string}>>()
-  exactExportCopies(source:string){const image=this.nativeImages.get(source);return image?(this.exportsByImage.get(image)??[]).map(file=>({...file})):[]}
+  exactExportCopies(source:string){const image=this.nativeImages.get(source);return image?(this.exportsByImage.get(image.imageHash)??[]).map(file=>({...file})):[]}
   verifiedExportCopies(): ReadonlyMap<string, string> {
-    const nativeHashes = new Set(this.nativeImages.values())
+    const nativeHashes = this.indexedNativeHashes()
     const copies = new Map<string, string>()
     for (const hash of nativeHashes) {
       for (const copy of this.exportsByImage.get(hash) ?? []) copies.set(copy.path, copy.sha256)
     }
     return copies
+  }
+  private indexedNativeHashes(): Set<string> {
+    const hashes = new Set<string>()
+    if (this.nativeImages.size===0 || this.exportsByImage.size===0) return hashes
+    for (const row of new AssetRepository(this.database).readyOriginalSources()) {
+      const native = this.nativeImages.get(row.source_path)
+      if (native?.sha256===row.sha256 && this.exportsByImage.has(native.imageHash)) hashes.add(native.imageHash)
+    }
+    return hashes
   }
   private watcherHolds=0
   private deferredWatchPaths=new Set<string>()
@@ -183,16 +194,24 @@ export class ScannerService {
     // An unplugged drive or unreadable folder is not evidence that its originals were deleted.
     const completedRoots=roots.filter((_root,index)=>all[index]?.errors.length===0)
     for(const file of this.nativeImages.keys())if(completedRoots.some(root=>within(file,root)))this.nativeImages.delete(file)
-    for(const resource of discovered)if(resource.imageSha256&&isNativePhotoSource(resource.absolutePath))this.nativeImages.set(resource.absolutePath,resource.imageSha256)
+    for(const resource of discovered)if(resource.imageSha256&&resource.sha256&&isNativePhotoSource(resource.absolutePath))this.nativeImages.set(resource.absolutePath,{imageHash:resource.imageSha256,sha256:resource.sha256})
     for(const file of this.exportImages.keys())if(completedRoots.some(root=>within(file,root)))this.exportImages.delete(file)
-    for(const resource of discovered)if(resource.imageSha256&&resource.sha256&&/[/\\]ScreenShot[/\\]/i.test(resource.absolutePath))this.exportImages.set(resource.absolutePath,{path:resource.absolutePath,size:resource.sizeBytes,sha256:resource.sha256,imageHash:resource.imageSha256})
+    for(const resource of discovered)if(resource.imageSha256&&resource.sha256&&inScreenShot(resource.absolutePath))this.exportImages.set(resource.absolutePath,{path:resource.absolutePath,size:resource.sizeBytes,sha256:resource.sha256,imageHash:resource.imageSha256})
     this.exportsByImage=new Map();for(const file of this.exportImages.values()){const group=this.exportsByImage.get(file.imageHash)??[];group.push({path:file.path,size:file.size,sha256:file.sha256});this.exportsByImage.set(file.imageHash,group)}
-    const nativeHashes=new Set(this.nativeImages.values())
-    // Only suppress exact exported image bytes, never equal filenames or visually similar photos.
-    const resources=discovered.filter(resource=>!(/[/\\]ScreenShot[/\\]/i.test(resource.absolutePath)&&resource.imageSha256&&nativeHashes.has(resource.imageSha256)))
-    const reconciled = await this.reconciler.reconcile(resources, completedRoots, () => progress.add({ assetsProcessed: 1 }))
+    const primary: DiscoveredResource[] = [], exports: DiscoveredResource[] = []
+    for (const resource of discovered) (inScreenShot(resource.absolutePath) ? exports : primary).push(resource)
+    const reconciled = await this.reconciler.reconcile(primary, completedRoots, () => progress.add({ assetsProcessed: 1 }), {
+      resources: exports,
+      select: items => {
+        if (!items.length) return items
+        // Check the current index once native writes and conflict handling have completed.
+        const nativeHashes = this.indexedNativeHashes()
+        return items.filter(item => !item.imageSha256 || !nativeHashes.has(item.imageSha256))
+      }
+    })
     progress.stage('scan-index')
-    const result: ScanResult = { scanId, roots, filesObserved: all.reduce((sum, item) => sum + item.filesObserved, 0), resourcesAccepted: resources.filter((item) => !['ignored', 'unknown_image', 'binary_companion'].includes(item.kind)).length, resourcesIgnored: resources.filter((item) => ['ignored', 'unknown_image', 'binary_companion'].includes(item.kind)).length, errors: all.flatMap((item) => item.errors), ...reconciled }
+    const ignored = discovered.filter(item => ['ignored', 'unknown_image', 'binary_companion'].includes(item.kind)).length
+    const result: ScanResult = { scanId, roots, filesObserved: all.reduce((sum, item) => sum + item.filesObserved, 0), resourcesAccepted: discovered.length-ignored-reconciled.exportsSuppressed, resourcesIgnored: ignored, errors: [...all.flatMap((item) => item.errors),...(reconciled.pathConflicts?['Some photo index paths conflict; existing records were preserved']:[])], ...reconciled }
     this.lastScan = result
     this.status = 'running'
     return result

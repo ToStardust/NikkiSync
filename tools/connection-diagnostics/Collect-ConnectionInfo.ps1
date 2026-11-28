@@ -23,7 +23,17 @@ function ConvertTo-SafeStatus([string]$Json) {
         if ($data.service -ne 'ready' -or -not (Test-Ipv4 ([string]$data.host))) { return $null }
         $port = 0
         if (-not [int]::TryParse([string]$data.port, [ref]$port) -or $port -lt 1 -or $port -gt 65535) { return $null }
-        return @{Host=[string]$data.host; Port=$port}
+        $status = @{Host=[string]$data.host; Port=$port}
+        $miniPort = if ($port -eq 28081) { 28082 } else { 28081 }
+        if ($data.miniProgramPort -eq $miniPort) { $status.MiniProgramPort = $miniPort }
+        if ($data.miniProgramPort -eq $port) {
+            $status.MiniProgramPort = $port
+            $routed = 0L
+            if ([long]::TryParse([string]$data.miniProgramTcpConnections, [ref]$routed) -and $routed -ge 0) {
+                $status.MiniProgramTcpConnections = $routed
+            }
+        }
+        return $status
     } catch { return $null }
 }
 
@@ -122,20 +132,22 @@ function Test-TcpPortSpec([string]$Spec, [int]$Port) {
     return $false
 }
 
-function ConvertFrom-ListenerRows($Rows, [int]$Port) {
-    $owners = @()
+function ConvertFrom-TcpListenerRows($Rows) {
     foreach ($row in $Rows) {
         $fields = ([string]$row).Trim() -split '\s+'
         # The state label is localized on some systems; the zero remote endpoint identifies listeners.
         if ($fields.Count -ne 5 -or $fields[0] -ne 'TCP') { continue }
-        if (-not $fields[1].EndsWith(':' + $Port) -or $fields[2] -notmatch '^(0\.0\.0\.0|\[::\]):0$') { continue }
+        if ($fields[2] -notmatch '^(0\.0\.0\.0|\[::\]):0$' -or $fields[1] -notmatch '^(.+):([0-9]{1,5})$') { continue }
+        $address = $Matches[1]
+        $port = [int]$Matches[2]
         $owner = 0
-        if ([int]::TryParse($fields[4], [ref]$owner) -and $owner -gt 0) { $owners += $owner }
+        if ($port -ge 1 -and $port -le 65535 -and [int]::TryParse($fields[4], [ref]$owner) -and $owner -gt 0) {
+            [pscustomobject]@{Address=$address;Port=$port;Owner=$owner}
+        }
     }
-    return @($owners | Sort-Object -Unique)
 }
 
-function Get-ListenerProgramPaths([int]$Port) {
+function Get-TcpListenerTable {
     $process = $null
     try {
         $info = New-Object Diagnostics.ProcessStartInfo
@@ -146,16 +158,38 @@ function Get-ListenerProgramPaths([int]$Port) {
         $reading = $process.StandardOutput.ReadToEndAsync()
         if (-not $process.WaitForExit(3000)) { $process.Kill(); return }
         if ($process.ExitCode -ne 0) { return }
-        foreach ($owner in @(ConvertFrom-ListenerRows ($reading.GetAwaiter().GetResult() -split '\r?\n') $Port)) {
-            try {
-                $item = Get-Process -Id $owner -ErrorAction Stop
-                # Used only for an exact local rule comparison. Never format or export this path.
-                $path = [string]$item.MainModule.FileName
-                if (-not [string]::IsNullOrWhiteSpace($path)) { $path }
-            } catch { }
-        }
+        return ConvertFrom-TcpListenerRows ($reading.GetAwaiter().GetResult() -split '\r?\n')
     } catch { }
     finally { if ($null -ne $process) { $process.Dispose() } }
+}
+
+function Get-ListenerProgramPaths($Listeners, [int]$Port, [int]$OwnerId = 0) {
+    foreach ($owner in @($Listeners | Where-Object { $_.Port -eq $Port -and ($OwnerId -eq 0 -or $_.Owner -eq $OwnerId) } |
+        Select-Object -ExpandProperty Owner -Unique)) {
+        try {
+            $item = Get-Process -Id $owner -ErrorAction Stop
+            # Used only for exact local rule comparison. Never export this path.
+            $path = [string]$item.MainModule.FileName
+            if ($path) { $path }
+        } catch { }
+    }
+}
+
+function Get-WeChatListenerCandidates($Listeners, [int]$SyncPort, [int]$ControlPort, [string]$SyncHost, [int]$MiniProgramPort = 0) {
+    $control = @($Listeners | Where-Object { $_.Port -eq $ControlPort -and $_.Address -eq '127.0.0.1' } |
+        Select-Object -ExpandProperty Owner -Unique)
+    if ($control.Count -ne 1) { return @{State='BackendUnknown'} }
+    $sync = @($Listeners | Where-Object {
+        $_.Owner -eq $control[0] -and $_.Port -eq $SyncPort -and $_.Address -in @($SyncHost,'0.0.0.0','[::]')
+    })
+    if ($sync.Count -eq 0) { return @{State='BackendUnknown'} }
+    $candidates = @($Listeners | Where-Object {
+        $_.Owner -eq $control[0] -and $_.Port -ne $SyncPort -and $_.Port -ne $ControlPort -and
+            ($MiniProgramPort -eq 0 -or $_.Port -eq $MiniProgramPort) -and
+            ($_.Address -eq '0.0.0.0' -or (Test-Ipv4 $_.Address))
+    })
+    if ($candidates.Count -eq 0) { return @{State='NoListener'} }
+    return @{State='PossibleListeners';Owner=$control[0];Listeners=$candidates}
 }
 
 function Get-AddressScope([string]$Value) {
@@ -286,10 +320,10 @@ function Get-RelatedRuleCounts($Rules, $ProgramPaths, [int]$Port, [int]$Profile)
     return $counts
 }
 
-function Get-FirewallSnapshot([int]$Port) {
+function Get-FirewallSnapshot([int]$Port, $ProgramPaths) {
     $policy = $null
     try {
-        $paths = @(Get-ListenerProgramPaths $Port)
+        $paths = @($ProgramPaths | Where-Object { $_ })
         $policy = New-Object -ComObject HNetCfg.FwPolicy2
         $active = [int]$policy.CurrentProfileTypes
         $rulesAvailable = $false; $rules = @()
@@ -308,6 +342,40 @@ function Get-FirewallSnapshot([int]$Port) {
         return @{Available=$true;OwnerKnown=($paths.Count -gt 0);Profiles=$profiles;ModifyState=$modify}
     } catch { return @{Available=$false} }
     finally { if ($null -ne $policy) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($policy) } }
+}
+
+function Format-WeChatListenerReport($Snapshot) {
+    if ($null -eq $Snapshot) { return }
+    'WeChat Mini Program TCP check (same backend; no connection made):'
+    if ($Snapshot.State -eq 'SharedPort') {
+        '  Shared App listener: TCP ' + $Snapshot.Port
+        if ($null -ne $Snapshot.TcpConnections) { '  Mini Program connections routed since the last QR: ' + $Snapshot.TcpConnections }
+        '  This counter records transport routing only.'
+        return
+    }
+    if ($Snapshot.State -eq 'BackendUnknown') {
+        '  Backend could not be identified. Open the PC assistant and keep the Mini Program connection QR visible, then run this check.'
+        return
+    }
+    if ($Snapshot.State -eq 'NoListener') {
+        '  No separate LAN listener found. When troubleshooting the Mini Program, keep its PC connection QR open while collecting.'
+        return
+    }
+    foreach ($entry in $Snapshot.Ports) {
+        '  Candidate listener: ' + (@($entry.Addresses | ForEach-Object { "${_}:$($entry.Port)" }) -join ', ')
+        if (-not $entry.Firewall.Available -or -not $entry.Firewall.OwnerKnown) {
+            '    Firewall or listener program unavailable.'
+            continue
+        }
+        foreach ($profile in $entry.Firewall.Profiles) {
+            if (-not $profile.RulesAvailable) { '    ' + $profile.Kind + ': related rules unavailable'; continue }
+            $counts = $profile.Counts
+            '    ' + $profile.Kind + ': enabled=' + $profile.Enabled + '; block-all=' + $profile.BlockAll +
+                '; default-inbound=' + $profile.DefaultInbound + '; app allow=' + $counts.ApplicationAllow +
+                '; app block=' + $counts.ApplicationBlock + '; port allow=' + $counts.PortAllow + '; port block=' + $counts.PortBlock
+        }
+    }
+    '  The candidate and its rule counts do not establish phone reachability.'
 }
 
 function Format-ConnectionReport($Snapshot) {
@@ -369,6 +437,10 @@ function Format-ConnectionReport($Snapshot) {
         $lines.Add('An explicit matching block can override an allow. A block on another adapter profile is not proof of a conflict on this connection.')
         $lines.Add('Repair candidates still require the desktop helper to validate its backend, current profile, permissions and encrypted backup. Candidate does not mean a repair was performed.')
     }
+    if ($null -ne $Snapshot.WeChat) {
+        $lines.Add('')
+        foreach ($line in @(Format-WeChatListenerReport $Snapshot.WeChat)) { $lines.Add($line) }
+    }
     $lines.Add('')
     $lines.Add('A successful local TCP check does not prove the phone can reach the PC.')
     $lines.Add('This tool does not change firewall, VPN, adapter or routing settings.')
@@ -388,7 +460,28 @@ foreach ($adapter in @($adapters | Where-Object { $_.State -eq 'Up' })) {
         if ($checks.Count -lt 12 -and (Test-Ipv4 $ip.Address)) { $checks += @{Address=$ip.Address; Success=(Test-LocalTcp $ip.Address $syncPort)} }
     }
 }
-$snapshot = @{Timestamp=[DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz'); System=[Environment]::OSVersion.Version.ToString(); Versions=@(Get-AssistantVersions); Status=$status; Adapters=$adapters; Listeners=$listeners; Checks=$checks; Firewall=(Get-FirewallSnapshot $syncPort)}
+$listenerTable = @(Get-TcpListenerTable)
+$programPaths = @(Get-ListenerProgramPaths $listenerTable $syncPort)
+$wechat = @{State='BackendUnknown'}
+if ($null -ne $status -and $status.MiniProgramPort -eq $syncPort) {
+    $wechat = @{State='SharedPort';Port=$syncPort;TcpConnections=$status.MiniProgramTcpConnections}
+} elseif ($null -ne $status) {
+    $wechat = Get-WeChatListenerCandidates $listenerTable $syncPort $DesktopPort $status.Host ([int]$status.MiniProgramPort)
+    if ($wechat.State -eq 'PossibleListeners') {
+        $candidatePorts = @($wechat.Listeners | Group-Object Port | Select-Object -First 4)
+        $backendPaths = @(Get-ListenerProgramPaths $listenerTable $syncPort $wechat.Owner |
+            Where-Object { [IO.Path]::GetFileName($_) -in @('NikkiSync-PC-service.exe','MomoCamera-PC-service.exe') })
+        $wechat.Ports = @(foreach ($group in $candidatePorts) {
+            $port = [int]$group.Name
+            @{
+                Port=$port
+                Addresses=@($group.Group | Select-Object -ExpandProperty Address -Unique)
+                Firewall=(Get-FirewallSnapshot $port $backendPaths)
+            }
+        })
+    }
+}
+$snapshot = @{Timestamp=[DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz'); System=[Environment]::OSVersion.Version.ToString(); Versions=@(Get-AssistantVersions); Status=$status; Adapters=$adapters; Listeners=$listeners; Checks=$checks; Firewall=(Get-FirewallSnapshot $syncPort $programPaths);WeChat=$wechat}
 $report = Format-ConnectionReport $snapshot
 $destination = Join-Path $OutputDirectory ('ConnectionReport-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.txt')
 try {

@@ -1,6 +1,7 @@
 using System.IO;
 using System.IO.Compression;
 using System.Buffers.Binary;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -198,8 +199,7 @@ public sealed class IconPackUpdater
     {
         UpdateHttp.RequireHttps(new Uri(feedUrl));
         if (!File.Exists(Path.Combine(_active, "manifest.json"))) return false;
-        byte[] feedBytes = await _download(feedUrl, 524288, token);
-        byte[] signature = await _download(feedUrl + ".sig", 1024, token);
+        var (feedBytes, signature) = await UpdateMirrors.ReadSignedAsync(feedUrl, 524288, _download, token);
         using var document = VerifySignedDocument(feedBytes, signature);
         string current = Hash(await File.ReadAllBytesAsync(Path.Combine(_active, "manifest.json"), token));
         var plan = Plan(document.RootElement, current);
@@ -219,7 +219,14 @@ public sealed class IconPackUpdater
             foreach (var feed in plan)
             {
                 token.ThrowIfCancellationRequested();
-                byte[] package = await _download(feed.DownloadUrl, feed.Size, token);
+                byte[] package = await UpdateMirrors.DownloadAsync(feed.DownloadUrl, UpdateMirrors.ArtifactMirror(feed.DownloadUrl),
+                    async (url, ct) =>
+                    {
+                        byte[] bytes = await _download(url, feed.Size, ct);
+                        if (bytes.Length < feed.Size)
+                            throw new HttpIOException(HttpRequestError.ResponseEnded, "Icon update response ended prematurely.");
+                        return bytes;
+                    }, token);
                 if (package.Length != feed.Size || Hash(package) != feed.Sha256)
                     throw new InvalidDataException("Icon update download failed verification.");
                 ApplyPackage(candidate, package, feed);

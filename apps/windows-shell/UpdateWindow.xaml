@@ -62,7 +62,7 @@
       <Border Style="{StaticResource Card}">
         <StackPanel>
           <TextBlock Text="下载安装包" FontSize="17" FontWeight="SemiBold"/>
-          <Border Background="#FBE8EF" CornerRadius="12" Padding="13,10" Margin="0,12,0,15"><TextBlock Text="GitHub 在中国大陆访问可能较慢。检查或下载慢时，推荐使用夸克或百度网盘。" Foreground="#80566C" FontSize="12"/></Border>
+          <Border Background="#FBE8EF" CornerRadius="12" Padding="13,10" Margin="0,12,0,15"><TextBlock Text="自动更新优先使用 GitHub，连接或下载中断时切换到 CNB。" Foreground="#80566C" FontSize="12"/></Border>
           <Grid>
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
             <Button x:Name="_quark" Style="{StaticResource SourceButton}" AutomationProperties.Name="打开夸克网盘">
@@ -80,7 +80,7 @@
       <Border Style="{StaticResource Card}">
         <StackPanel>
           <TextBlock Text="一键更新" FontSize="17" FontWeight="SemiBold"/>
-          <TextBlock Text="通过 GitHub 检查并下载，完成校验后自动替换电脑程序、重新启动。" Foreground="{StaticResource Muted}" FontSize="12" Margin="0,7,0,0"/>
+          <TextBlock Text="优先下载安装差分，校验通过后替换程序并重启。" Foreground="{StaticResource Muted}" FontSize="12" Margin="0,7,0,0"/>
           <Border Background="#FAF0F3" CornerRadius="13" Padding="14,11" Margin="0,13,0,0">
             <StackPanel><TextBlock x:Name="_status" AutomationProperties.LiveSetting="Polite"/><ScrollViewer x:Name="_notesPanel" MaxHeight="140" VerticalScrollBarVisibility="Auto" Visibility="Collapsed" Margin="0,7,0,0"><TextBlock x:Name="_notes" Foreground="{StaticResource Muted}" FontSize="12"/></ScrollViewer></StackPanel>
           </Border>
@@ -99,7 +99,7 @@
         </StackPanel>
       </Border>
       <Expander Header="高级设置 · 自定义签名更新源" Foreground="{StaticResource Muted}" Margin="5,3,5,8">
-        <StackPanel Margin="0,12,0,0"><TextBlock Text="仅填写开发者提供的 HTTPS 更新清单地址；留空使用 GitHub。普通网盘分享链接不能用于一键更新。" FontSize="12"/><TextBox x:Name="_source" Margin="0,10,0,0" AutomationProperties.Name="自定义签名更新源地址"/><Button x:Name="_saveSource" Content="保存并检查" HorizontalAlignment="Left" Margin="0,10,0,0"/></StackPanel>
+        <StackPanel Margin="0,12,0,0"><TextBlock Text="留空或填写项目的固定更新地址时，自动按 GitHub、CNB 的顺序检查。可填写开发者提供的其他 HTTPS 签名清单地址。" FontSize="12"/><TextBox x:Name="_source" Margin="0,10,0,0" AutomationProperties.Name="自定义签名更新源地址"/><Button x:Name="_saveSource" Content="保存并检查" HorizontalAlignment="Left" Margin="0,10,0,0"/></StackPanel>
       </Expander>
     </StackPanel>
   </ScrollViewer>

@@ -44,6 +44,7 @@ public final class PhotoViewerPage extends FrameLayout implements ChromeNavigati
     private ContentBackdrop liveBackdrop;
     private LiquidGlassDockView liveGlass;
     private boolean covered;
+    private boolean liveExportInProgress;
     private Runnable dismissed=()->{};
     public void setOnDismissListener(Runnable listener){dismissed=listener==null?()->{}:listener;}
 
@@ -168,6 +169,7 @@ public final class PhotoViewerPage extends FrameLayout implements ChromeNavigati
     public void setRemoteVideo(app.nikkisync.mobile.net.NikkiSyncClient client,String assetId){setLivePhoto(LivePhotoPlayback.remoteVideo(activity,client,assetId));}
     void setLivePhoto(LivePhotoPlayback playback){
         clearLivePhoto();live=playback;
+        live.setSuspendedForExport(liveExportInProgress);
         // Texture content shares the photo transform; the gesture surface and buttons stay fixed.
         addView(live.surface(),indexOfChild(image)+1,new LayoutParams(-1,-1));
         live.controls().setBackgroundColor(Color.TRANSPARENT);
@@ -193,6 +195,10 @@ public final class PhotoViewerPage extends FrameLayout implements ChromeNavigati
             &&gesture==0&&!multiplePointers&&zoom<=1.001f&&!pagingHandoff&&Math.abs(pagingOffset)<.5f&&(pagingAnimation==null||!pagingAnimation.isRunning()));
     }
     @Override public void setCovered(boolean value){covered=value;updateLivePhoto();}
+    public void setLiveExportInProgress(boolean value){
+        liveExportInProgress=value;
+        if(live!=null)live.setSuspendedForExport(value);
+    }
     @Override protected void dispatchDraw(Canvas canvas){if(liveBackdrop!=null&&canvas.isHardwareAccelerated())liveBackdrop.record(getWidth(),getHeight());super.dispatchDraw(canvas);}
 
     public void addAction(String label,Runnable action){addAction(label,true,action);}

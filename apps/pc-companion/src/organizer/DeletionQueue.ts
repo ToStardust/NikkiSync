@@ -8,15 +8,17 @@ import {SyncReadRepository,type DatabaseManager} from '@nikkisync/database'
 import {jpegImageLength} from '../scanner/JpegImageBoundary.js'
 import {isNativePhotoSource} from '../scanner/NativePhotoLayout.js'
 import {mediaFingerprint} from '../server/MediaFingerprint.js'
-import {recycleMany as nativeRecycleMany} from './NativeMediaOperations.js'
+import {hardLinksFor as nativeHardLinksFor,recycleMany as nativeRecycleMany} from './NativeMediaOperations.js'
 
 export type FilePlan={path:string;sha256:string;size:number}
-type Plan={files:FilePlan[];revision:number;mediaFingerprint?:string;batchVerification?:boolean}
+type HardLinkGroup={paths:string[];inScope:string[]}
+type Plan={files:FilePlan[];revision:number;mediaFingerprint?:string;batchVerification?:boolean;hardLinks?:HardLinkGroup[]}
 export type FileResult={path:string;recycled:boolean;reason?:string}
 export interface DeletionQueueOptions {
   exportsFor?:(source:string)=>FilePlan[]
   recycleMany?:(files:FilePlan[])=>Promise<FileResult[]>
   preview?:(file:FilePlan)=>Promise<Uint8Array>
+  hardLinksFor?:(source:string)=>Promise<string[]>
 }
 type Work={kind:'prepare'|'execute';approval?:string}
 type CatalogEntry={path:string;size:number;imageHash:string}
@@ -29,7 +31,8 @@ async function hash(file:string,end?:number):Promise<string>{const digest=create
 function planFailure(error:unknown,fallback:string):string{
   const code=error instanceof Error?((error as NodeJS.ErrnoException).code??error.message):''
   switch(code){
-    case 'hard_link':return '照片包含硬链接副本，暂不支持安全回收；原文件保留，请在电脑原位置处理'
+    case 'hard_link':return '无法核对照片的硬链接位置，原文件保留；请检查文件访问权限后重试'
+    case 'hard_link_changed':return '照片的硬链接位置已变化，未执行删除；请重新选择'
     case 'link':return '照片或目录使用了路径链接，暂不支持安全回收；原文件保留，请在电脑原位置处理'
     case 'scope':return '照片已不在当前同步目录内，未执行删除；请检查同步目录后重新选择'
     case 'ENOENT':case 'ENOTDIR':return '关联文件已不存在或位置已移动，未执行删除；请重新扫描后选择'
@@ -120,14 +123,14 @@ export class DeletionQueue {
     const plan=JSON.parse(row.plan) as Plan
     const file=[...plan.files].sort((a,b)=>a.size-b.size).find(item=>/\.(jpe?g|png|webp)$/i.test(item.path)&&item.size<=256*1024*1024)
     if(!file)return undefined
-    if(!this.options.preview){try{await this.checkFile(file);return file.size<=32*1024*1024?file:undefined}catch{return undefined}}
+    if(!this.options.preview){try{await this.checkFile(file,this.isPlannedHardLink(file,plan));return file.size<=32*1024*1024?file:undefined}catch{return undefined}}
     const key=createHash('sha256').update(JSON.stringify(file)).digest('hex')
     let entry=this.previews.get(key)
     if(entry){this.previews.delete(key);this.previews.set(key,entry)}
     else{
       const pending={promise:Promise.resolve(new Uint8Array())} as {promise:Promise<Uint8Array>;bytes?:Uint8Array}
       pending.promise=(async()=>{
-        await this.checkFile(file);const bytes=await this.options.preview!(file)
+        await this.checkFile(file,this.isPlannedHardLink(file,plan));const bytes=await this.options.preview!(file)
         if(bytes.byteLength<4||bytes.byteLength>2*1024*1024||bytes[0]!==255||bytes[1]!==216)throw new Error('preview')
         if(this.previews.get(key)===pending){pending.bytes=bytes;this.previewBytes+=bytes.byteLength;while(this.previews.size>96||this.previewBytes>32*1024*1024){const oldest=this.previews.keys().next().value!;const previous=this.previews.get(oldest);this.previews.delete(oldest);this.previewBytes-=previous?.bytes?.byteLength??0}}
         return bytes
@@ -144,7 +147,8 @@ export class DeletionQueue {
     const row=raw as Row;const plan=JSON.parse(row.plan) as Plan
     const sessionCancelled=!device&&row.state==='cancelled'&&row.device.startsWith('wechat:')&&row.message.startsWith(wechatSessionEnded)
     return {id:row.id,assetId:row.asset_id,state:row.state,message:row.message,online:row.lease>this.clock()-45_000,resultAcknowledged:!!row.dismissed,batchVerified:row.approval.startsWith('authorized:'),batchVerification:!!plan.batchVerification,previewVersion:plan.mediaFingerprint??createHash('sha256').update(JSON.stringify(plan.files)).digest('hex'),...(device&&row.state==='confirming'?{approval:row.approval}:{}),...(sessionCancelled?{sessionCancelled:true}:{}),
-      files:plan.files.map(file=>({name:path.basename(file.path),size:file.size,...(!device?{folder:path.basename(path.dirname(file.path))}:{})})),count:plan.files.length}
+      files:plan.files.map(file=>({name:path.basename(file.path),size:file.size,...(!device?{folder:path.basename(path.dirname(file.path)),...(this.isPlannedHardLink(file,plan)?{hardLink:true,location:file.path}:{})}:{})})),count:plan.files.length,
+      ...(!device&&plan.hardLinks?.length?{hardLinkCount:plan.hardLinks.reduce((sum,group)=>sum+group.inScope.length,0),hardLinksOutside:plan.hardLinks.reduce((sum,group)=>sum+group.paths.length-group.inScope.length,0)}:{})}
   })}
   async sync(device:string,intents:DeleteIntent[]){return this.lock(async()=>{
     if(this.closing)throw new Error('stopping')
@@ -252,12 +256,13 @@ export class DeletionQueue {
       const current=remaining.length?await this.plan(row.asset_id,plan.revision,batch,plan):{...plan,files:[]}
       if(JSON.stringify(current)!==JSON.stringify({...plan,files:remaining}))throw new Error('changed')
       // All files are checked before any operation. The native helper also rechecks each file immediately before recycling.
-      for(const file of remaining)await this.validate(file)
+      await this.verifyHardLinks(plan,batch)
+      for(const file of remaining)await this.validate(file,this.isPlannedHardLink(file,plan))
     }catch(error){if(!this.closing&&this.row(id)?.state==='checking')this.finish(id,'changed',planFailure(error,'文件已变化，未执行删除；请重新同步后选择'));return}
     if(this.closing||this.pauseIfOffline(row))return
     this.finish(id,'executing','正在移入回收站')
     let completed=0
-    try{for(const file of remaining){if(this.closing)throw new Error('stopping');await this.validate(file);await this.recycle(file);completed++;this.finish(id,'executing',`正在移入回收站 ${completed}/${remaining.length} 个文件`)}this.finish(id,'recycled','已移入电脑回收站，可从回收站恢复');for(const file of plan.files)batch.recycled.set(file.path.toLowerCase(),file);this.metrics.recycled++}
+    try{for(const file of remaining){if(this.closing)throw new Error('stopping');await this.validate(file,this.isPlannedHardLink(file,plan));await this.recycle(file);completed++;this.finish(id,'executing',`正在移入回收站 ${completed}/${remaining.length} 个文件`)}this.finish(id,'recycled','已移入电脑回收站，可从回收站恢复');for(const file of plan.files)batch.recycled.set(file.path.toLowerCase(),file);this.metrics.recycled++}
     catch{
       const missing=(await Promise.all(remaining.map(file=>lstat(file.path).then(()=>false,()=>true)))).some(Boolean)
       this.finish(id,'failed',missing?`已确认回收 ${completed}/${remaining.length} 个文件，部分处理结果需检查电脑回收站；未继续处理其余文件`:'无法移入回收站，原文件保留；不会永久删除')
@@ -274,7 +279,8 @@ export class DeletionQueue {
       try{
         const asset=this.reads.getAsset(row.asset_id),resources=this.reads.listResources(row.asset_id)
         if(!asset||asset.asset_state==='deleted'||(plan.mediaFingerprint?mediaFingerprint(resources)!==plan.mediaFingerprint:Number(asset.revision)!==plan.revision))throw new Error('changed')
-        for(const file of plan.files)if(!this.credited(file,batch))await this.checkFile(file)
+        await this.verifyHardLinks(plan,batch)
+        for(const file of plan.files)if(!this.credited(file,batch))await this.checkFile(file,this.isPlannedHardLink(file,plan))
         if(!this.closing&&this.row(row.id)?.state==='checking')ready.push({row,plan})
       }catch(error){if(this.row(row.id)?.state==='checking')this.finish(row.id,'changed',planFailure(error,'照片文件或同步范围已变化，未执行删除；请重新选择'))}
     }
@@ -306,7 +312,7 @@ export class DeletionQueue {
             outcomes.set(result.path.toLowerCase(),result.recycled&&!gone?{...result,recycled:false,reason:'unconfirmed'}:result)
           }
         }else{
-          for(const file of chunk){try{await this.validate(file);await this.recycle(file);outcomes.set(file.path.toLowerCase(),{path:file.path,recycled:true})}catch{outcomes.set(file.path.toLowerCase(),{path:file.path,recycled:false,reason:'changed'})}}
+          for(const file of chunk){try{await this.validate(file,selected.some(item=>this.isPlannedHardLink(file,item.plan)));await this.recycle(file);outcomes.set(file.path.toLowerCase(),{path:file.path,recycled:true})}catch{outcomes.set(file.path.toLowerCase(),{path:file.path,recycled:false,reason:'changed'})}}
         }
       }catch{for(const file of chunk)outcomes.set(file.path.toLowerCase(),{path:file.path,recycled:false,reason:'interrupted'})}
     }
@@ -323,18 +329,36 @@ export class DeletionQueue {
   }
   private finish(id:string,state:string,message:string){this.db.connection.prepare('UPDATE organizer_deletions SET state=?,message=? WHERE id=?').run(state,message,id)}
   private credited(file:FilePlan,batch:Batch){const done=batch.recycled.get(file.path.toLowerCase());return done?.sha256===file.sha256&&done.size===file.size}
-  private async safe(file:string){
+  private async safe(file:string,allowHardLink=false){
     if(!path.isAbsolute(file))throw new Error('scope')
     const full=path.resolve(file),physical=await realpath(full)
     if(physical.toLowerCase()!==full.toLowerCase()||(await lstat(full)).isSymbolicLink())throw new Error('link')
     let allowed=false
     for(const root of this.roots())if(within(full,path.resolve(root))&&within(physical,await realpath(root)))allowed=true
     if(!allowed)throw new Error('scope')
-    const info=await lstat(full);if(!info.isFile())throw new Error('not_regular');if(info.nlink>1)throw new Error('hard_link')
+    const info=await lstat(full);if(!info.isFile())throw new Error('not_regular');if(info.nlink>1&&!allowHardLink)throw new Error('hard_link')
     return info
   }
-  private async validate(file:FilePlan){const info=await this.safe(file.path);if(info.size!==file.size||await hash(file.path)!==file.sha256)throw new Error('changed')}
-  private async checkFile(file:FilePlan){const info=await this.safe(file.path);if(info.size!==file.size)throw new Error('changed')}
+  private async validate(file:FilePlan,allowHardLink=false){const info=await this.safe(file.path,allowHardLink);if(info.size!==file.size||await hash(file.path)!==file.sha256)throw new Error('changed')}
+  private async checkFile(file:FilePlan,allowHardLink=false){const info=await this.safe(file.path,allowHardLink);if(info.size!==file.size)throw new Error('changed')}
+  private isPlannedHardLink(file:FilePlan,plan:Plan){return !!plan.hardLinks?.some(group=>group.inScope.some(item=>item.toLowerCase()===file.path.toLowerCase()))}
+  private async enumerateHardLinks(file:string,count?:number){
+    let paths:string[]
+    try{paths=await (this.options.hardLinksFor??nativeHardLinksFor)(file)}catch{throw new Error('hard_link')}
+    if(!Array.isArray(paths)||paths.length<2||paths.length>100||paths.some(item=>typeof item!=='string'||!path.isAbsolute(item)))throw new Error('hard_link')
+    paths=paths.map(item=>path.resolve(item)).sort((a,b)=>a.toLowerCase().localeCompare(b.toLowerCase()))
+    if(new Set(paths.map(item=>item.toLowerCase())).size!==paths.length||!paths.some(item=>item.toLowerCase()===path.resolve(file).toLowerCase())||(count!==undefined&&paths.length!==count))throw new Error('hard_link_changed')
+    return paths
+  }
+  private async verifyHardLinks(plan:Plan,batch:Batch){
+    for(const group of plan.hardLinks??[]){
+      const remaining=group.inScope.filter(item=>!batch.recycled.has(item.toLowerCase()))
+      if(!remaining.length)continue
+      if(remaining.length!==group.inScope.length)throw new Error('hard_link_changed')
+      const current=await this.enumerateHardLinks(remaining[0]!)
+      if(JSON.stringify(current.map(item=>item.toLowerCase()))!==JSON.stringify(group.paths.map(item=>item.toLowerCase())))throw new Error('hard_link_changed')
+    }
+  }
   private async plan(assetId:string,revision:number,batch:Batch,requested?:Plan):Promise<Plan>{
     const asset=this.reads.getAsset(assetId)
     const all=this.reads.listResources(assetId)
@@ -346,9 +370,9 @@ export class DeletionQueue {
       const file={path:String(resource.source_path),sha256:String(resource.sha256),size:Number(resource.size_bytes)}
       if(!/\.(jpe?g|png|webp|mp4)$/i.test(file.path)||!/^source_/.test(String(resource.role))||!/[a-f0-9]{64}/.test(file.sha256))throw new Error('resource')
       if(this.credited(file,batch))continue
-      if(requested?.batchVerification)await this.checkFile(file);else await this.validate(file);files.push(file)
+      if(requested?.batchVerification)await this.checkFile(file,true);else await this.validate(file,true);files.push(file)
       if(String(resource.role)==='source_high_quality'&&isNativePhotoSource(file.path)&&/\.jpe?g$/i.test(file.path)){
-        if(this.options.exportsFor){for(const copy of this.options.exportsFor(file.path)){await this.checkFile(copy);files.push(copy)}}
+        if(this.options.exportsFor){for(const copy of this.options.exportsFor(file.path)){await this.checkFile(copy,true);files.push(copy)}}
         else{const end=await jpegImageLength(file.path,file.size);if(end)imageHashes.add(await hash(file.path,end))}
       }
     }
@@ -357,14 +381,28 @@ export class DeletionQueue {
       const catalog=await(batch.catalog??=this.catalog())
       for(const entry of catalog)if(imageHashes.has(entry.imageHash)&&!batch.recycled.has(entry.path.toLowerCase())){
         // Catalogue matches are hints only. Recheck selected image bytes and full fingerprint before adding them.
-        const info=await this.safe(entry.path),end=await jpegImageLength(entry.path,info.size)
+        const info=await this.safe(entry.path,true),end=await jpegImageLength(entry.path,info.size)
         if(info.size!==entry.size||!end||!imageHashes.has(await hash(entry.path,end)))throw new Error('changed')
         files.push({path:entry.path,size:info.size,sha256:await hash(entry.path)})
       }
     }
+    const groups:HardLinkGroup[]=[],grouped=new Set<string>()
+    for(const file of [...files]){
+      const info=await this.safe(file.path,true),key=path.resolve(file.path).toLowerCase()
+      if(info.nlink<=1||grouped.has(key))continue
+      const paths=await this.enumerateHardLinks(file.path,info.nlink),inScope:string[]=[]
+      for(const linked of paths){
+        let linkedInfo
+        try{linkedInfo=await this.safe(linked,true)}catch(error){if(error instanceof Error&&error.message==='scope')continue;throw error}
+        if(!/\.(jpe?g|png|webp|mp4)$/i.test(linked)||linkedInfo.size!==file.size)throw new Error('hard_link')
+        inScope.push(linked);files.push({path:linked,size:file.size,sha256:file.sha256});grouped.add(linked.toLowerCase())
+      }
+      if(!inScope.some(item=>item.toLowerCase()===key))throw new Error('hard_link_changed')
+      groups.push({paths,inScope})
+    }
     const unique=[...new Map(files.map(file=>[file.path.toLowerCase(),file])).values()].sort((a,b)=>a.path.localeCompare(b.path))
     if(unique.length>100)throw new Error('too_many_files')
-    return {files:unique,revision,...(requested?.mediaFingerprint?{mediaFingerprint:requested.mediaFingerprint}:{}),...(requested?.batchVerification?{batchVerification:true}:{})}
+    return {files:unique,revision,...(requested?.mediaFingerprint?{mediaFingerprint:requested.mediaFingerprint}:{}),...(requested?.batchVerification?{batchVerification:true}:{}),...(groups.length?{hardLinks:groups}:{})}
   }
   private async catalog():Promise<CatalogEntry[]>{
     this.metrics.catalogPasses++;let visited=0;const result:CatalogEntry[]=[]
@@ -374,7 +412,7 @@ export class DeletionQueue {
       const file=path.join(dir,entry.name);if(entry.isSymbolicLink())continue
       if(entry.isDirectory()){await walk(file);continue}
       if(!entry.isFile()||!/\.jpe?g$/i.test(file))continue
-      const info=await this.safe(file),end=await jpegImageLength(file,info.size)
+      const info=await this.safe(file,true),end=await jpegImageLength(file,info.size)
       if(end){this.metrics.catalogImages++;result.push({path:file,size:info.size,imageHash:await hash(file,end)})}
     }}
     for(const root of this.roots())if(/^ScreenShot$/i.test(path.basename(root)))await walk(root)

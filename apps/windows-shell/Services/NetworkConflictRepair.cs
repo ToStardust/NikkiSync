@@ -1,4 +1,5 @@
 using System.IO;
+using System.Globalization;
 
 namespace NikkiSync.WindowsShell.Services;
 
@@ -37,36 +38,42 @@ public static class NetworkConflictRepair
         }
         return false;
     }
-    private static bool Target(ConflictRule rule,NetworkAuthorizationPlan plan)=>
+    private static bool Target(ConflictRule rule,NetworkAuthorizationPlan plan,bool includeMiniProgram)=>
         string.Equals(rule.Program,plan.Program,StringComparison.OrdinalIgnoreCase)&&rule.Direction==1&&rule.Action==0
-        &&rule.Protocol is 6 or 256&&MatchesPort(rule.LocalPorts,plan.Port);
+        &&rule.Protocol is 6 or 256&&(MatchesPort(rule.LocalPorts,plan.Port)||
+            includeMiniProgram&&MatchesPort(rule.LocalPorts,NetworkAuthorizationPlan.MiniProgramPort(plan.Port)));
     private static bool Simple(ConflictRule rule)=>rule.Protocol==6&&rule.LocalAddresses is "*" or "Any"
         &&rule.RemoteAddresses is "*" or "Any"&&rule.RemotePorts is "*" or "Any"
         &&rule.InterfaceTypes=="All"&&!rule.RestrictedInterfaces&&rule.Service==""&&rule.Grouping==""&&!rule.EdgeTraversal;
+    private static bool RepairablePortScope(ConflictRule rule, NetworkAuthorizationPlan plan, bool includeMiniProgram)
+        // App blocks retain the existing behavior. Only a dedicated TCP port can add a new automatic repair target.
+        => MatchesPort(rule.LocalPorts, plan.Port) || includeMiniProgram &&
+            rule.LocalPorts.Trim() == NetworkAuthorizationPlan.MiniProgramPort(plan.Port).ToString(CultureInfo.InvariantCulture);
     private static void CheckProfile(int profile){if(profile is not (2 or 4))throw new InvalidDataException("Unknown or managed network profile.");}
-    public static ConflictSummary Inspect(IReadOnlyList<ConflictRule> rules,NetworkAuthorizationPlan plan,int profile)
+    public static ConflictSummary Inspect(IReadOnlyList<ConflictRule> rules,NetworkAuthorizationPlan plan,int profile,bool includeMiniProgram = false)
     {
         CheckProfile(profile);
-        var candidates=rules.Where(rule=>Target(rule,plan)&&rule.Enabled&&(rule.Profiles&profile)!=0).ToArray();
-        return new(candidates.Length,candidates.Count(rule=>Simple(rule)&&rules.Count(other=>SameIdentity(other,rule))==1));
+        var candidates=rules.Where(rule=>Target(rule,plan,includeMiniProgram)&&rule.Enabled&&(rule.Profiles&profile)!=0).ToArray();
+        return new(candidates.Length,candidates.Count(rule=>Simple(rule)&&RepairablePortScope(rule,plan,includeMiniProgram)&&rules.Count(other=>SameIdentity(other,rule))==1));
     }
-    private static void ValidateJournal(IReadOnlyList<ConflictChange> changes,NetworkAuthorizationPlan plan)
+    private static void ValidateJournal(IReadOnlyList<ConflictChange> changes,NetworkAuthorizationPlan plan,bool includeMiniProgram)
     {
         if(changes.Count>32||changes.Any(change=>changes.Count(other=>SameIdentity(other.Before,change.Before))!=1))throw new InvalidDataException("Invalid repair journal.");
         foreach(var change in changes)
         {
             var a=change.Before;var b=change.After;
-            if(!Target(a,plan)||!Simple(a)||!a.Enabled||!(a.Profiles is >=1 and <=7 or int.MaxValue)||b.Profiles is <1 or >7
+            if(!Target(a,plan,includeMiniProgram)||!Simple(a)||!RepairablePortScope(a,plan,includeMiniProgram)||!a.Enabled||!(a.Profiles is >=1 and <=7 or int.MaxValue)||b.Profiles is <1 or >7
                 ||a with{Enabled=b.Enabled,Profiles=b.Profiles}!=b||(a.Profiles&1)!=(b.Profiles&1)
                 ||(b.Enabled?b.Profiles==(a.Profiles&7)||(b.Profiles&a.Profiles)!=b.Profiles:(b.Profiles&a.Profiles)!=b.Profiles||(a.Profiles&1)!=0))
                 throw new InvalidDataException("Invalid repair journal scope.");
         }
     }
-    public static int Repair(IConflictRules rules,IConflictJournal journal,NetworkAuthorizationPlan plan,int profile)
+    public static int Repair(IConflictRules rules,IConflictJournal journal,NetworkAuthorizationPlan plan,int profile,bool includeMiniProgram = false)
     {
         CheckProfile(profile);
-        var before=rules.Read();var previous=journal.Load().ToList();ValidateJournal(previous,plan);
-        var changes=before.Where(rule=>Target(rule,plan)&&rule.Enabled&&(rule.Profiles&profile)!=0&&Simple(rule)&&before.Count(other=>SameIdentity(other,rule))==1)
+        var before=rules.Read();var previous=journal.Load().ToList();ValidateJournal(previous,plan,includeMiniProgram);
+        var changes=before.Where(rule=>Target(rule,plan,includeMiniProgram)&&rule.Enabled&&(rule.Profiles&profile)!=0&&Simple(rule)&&
+                RepairablePortScope(rule,plan,includeMiniProgram)&&before.Count(other=>SameIdentity(other,rule))==1)
             .Select(rule=>{var remaining=(rule.Profiles&7)&~profile;return new ConflictChange(rule,remaining==0?rule with{Enabled=false}:rule with{Profiles=remaining});}).ToArray();
         if(changes.Length==0)return 0;
         if(changes.Length>16)throw new InvalidDataException("Too many conflicts.");
@@ -78,7 +85,7 @@ public static class NetworkConflictRepair
             else if(pending[index].After==change.Before)pending[index]=pending[index] with{After=change.After};
             else throw new InvalidDataException("Rule changed since previous repair.");
         }
-        ValidateJournal(pending,plan);journal.Save(pending); // Durable BEFORE the first change.
+        ValidateJournal(pending,plan,includeMiniProgram);journal.Save(pending); // Durable BEFORE the first change.
         try
         {
             foreach(var change in changes)rules.Change(change.Before,change.After.Enabled,change.After.Profiles);
@@ -95,9 +102,9 @@ public static class NetworkConflictRepair
             journal.Save(unresolved);throw;
         }
     }
-    public static int Restore(IConflictRules rules,IConflictJournal journal,NetworkAuthorizationPlan plan)
+    public static int Restore(IConflictRules rules,IConflictJournal journal,NetworkAuthorizationPlan plan,bool includeMiniProgram = false)
     {
-        var saved=journal.Load();ValidateJournal(saved,plan);var pending=saved.ToList();var restored=0;
+        var saved=journal.Load();ValidateJournal(saved,plan,includeMiniProgram);var pending=saved.ToList();var restored=0;
         foreach(var change in saved)
         {
             var current=rules.Read().Where(rule=>SameIdentity(rule,change.Before)).ToArray();

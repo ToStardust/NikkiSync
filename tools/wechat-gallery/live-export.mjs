@@ -53,12 +53,13 @@ async function verifyRemux(before,path,ffprobe){
  }
 }
 const filter='scale=64:64:force_original_aspect_ratio=decrease,pad=64:64:(ow-iw)/2:(oh-ih)/2,format=rgb24';
-async function matchCover(jpeg,mp4,frames,ffmpeg){
+export async function matchCoverFrameIndex(jpeg,mp4,ffmpeg,expectedFrames){
  const cover=await run(ffmpeg,['-v','error','-nostdin','-i',jpeg,'-frames:v','1','-vf',filter,'-f','rawvideo','-'],12288);
  const decoded=await run(ffmpeg,['-v','error','-nostdin','-i',mp4,'-map','0:v:0','-vf',filter,'-fps_mode','passthrough','-f','rawvideo','-'],12288*3600);
- try{if(cover.length!==12288||decoded.length!==frames.length*12288)throw new Error('Live cover decode');let best=Infinity,index=-1;
-  for(let n=0;n<frames.length;n++){let sum=0;for(let p=0;p<12288;p++){const d=cover[p]-decoded[n*12288+p];sum+=d*d;}const error=sum/12288/65025;if(error<best){best=error;index=n;}}
-  if(best>0.025||index<0)throw new Error('无法可靠匹配 Live 封面');return Math.round(Number(frames[index].best_effort_timestamp_time)*1000000);
+ try{const frameCount=decoded.length/12288;
+  if(cover.length!==12288||!Number.isSafeInteger(frameCount)||!frameCount||expectedFrames!==undefined&&frameCount!==expectedFrames)throw new Error('Live cover decode');let best=Infinity,index=-1;
+  for(let n=0;n<frameCount;n++){let sum=0;for(let p=0;p<12288;p++){const d=cover[p]-decoded[n*12288+p];sum+=d*d;}const error=sum/12288/65025;if(error<best){best=error;index=n;}}
+  if(best>0.025||index<0)throw new Error('无法可靠匹配 Live 封面');return index;
  }finally{cover.fill(0);decoded.fill(0);}
 }
 export async function exportLive(jpeg,video,{presentationUs,metadata,exif=true,ffmpeg='ffmpeg',ffprobe='ffprobe'}={}){
@@ -71,7 +72,7 @@ export async function exportLive(jpeg,video,{presentationUs,metadata,exif=true,f
   const before=JSON.parse((await run(ffprobe,['-v','error','-show_streams','-show_packets','-show_data_hash','sha256','-of','json',mp4])).toString()),all=before.streams;
   if(all.filter(x=>x.codec_type==='video').length!==1||all.filter(x=>x.codec_type==='audio').length>1||all.some(x=>!['video','audio'].includes(x.codec_type)))throw new Error('Unsupported Live tracks');
   const times=frames.map(x=>Math.round(Number(x.best_effort_timestamp_time)*1000000));
-  const pts=presentationUs===undefined?await matchCover(jpg,mp4,frames,ffmpeg):presentationUs;
+  const pts=presentationUs===undefined?times[await matchCoverFrameIndex(jpg,mp4,ffmpeg,frames.length)]:presentationUs;
   if(!Number.isSafeInteger(pts)||pts<0||!times.some(x=>Math.abs(x-pts)<=1000))throw new Error('Live cover PTS unavailable');
   const angle=rotation(all.find(x=>x.codec_type==='video'));if(!Number.isInteger(angle)||angle%90!==0)throw new Error('Unsupported Live display matrix');
   await run(ffmpeg,['-v','error','-nostdin','-n','-i',mp4,'-map','0:v:0','-map','0:a:0?','-c','copy','-map_metadata','-1','-metadata:s:v:0','rotate='+angle,'-f','mov',output]);

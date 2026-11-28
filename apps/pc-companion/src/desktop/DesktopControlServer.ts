@@ -6,7 +6,7 @@ import type { DesktopStatus } from './DesktopStatusService.js'
 import type { LocalRemotePhotoResource, RemoteSelectionPage } from '../remote/RemoteFileProvider.js'
 import type { CreatedRemoteSession, RemoteSessionStatus } from '../remote/RemoteSessionStore.js'
 import { renderDesktopPage } from './DesktopPage.js'
-import type { WeChatGalleryStatus } from '../wechat/WeChatGalleryService.js'
+import { MiniProgramPortUnavailable, type WeChatGalleryStatus } from '../wechat/WeChatGalleryService.js'
 import type { MetadataRecipient } from '../metadata/MetadataOnlineConsent.js'
 import type {ExtraScanDirectories} from '../scanner/ExtraScanDirectories.js'
 import type {DeletionQueue} from '../organizer/DeletionQueue.js'
@@ -162,7 +162,12 @@ export function createDesktopControlServer(config: DesktopControlServerConfig): 
           const wechat=config.wechatGallery
           if(request.method==='GET' && requestUrl.pathname==='/api/wechat/status'){json(response,200,wechat.status());return}
           if(request.method==='POST' && requestUrl.pathname==='/api/wechat/session'){
-            const session=await wechat.start();
+            const session=await wechat.start().catch(error=>{
+              if(!(error instanceof MiniProgramPortUnavailable))throw error;
+              json(response,409,{error:'mini_program_port_unavailable',port:error.port});
+              return undefined;
+            });
+            if(!session)return;
             if(response.destroyed){await wechat.stop();return}
             json(response,200,session);return
           }

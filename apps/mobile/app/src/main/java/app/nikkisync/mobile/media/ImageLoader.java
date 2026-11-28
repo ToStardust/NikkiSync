@@ -14,17 +14,20 @@ import app.nikkisync.mobile.R;
 
 import app.nikkisync.mobile.model.Models.AssetSummary;
 import app.nikkisync.mobile.net.NikkiSyncClient;
+import app.nikkisync.mobile.util.TaskProgress;
 
 import java.io.InputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.ExecutorService;
@@ -146,9 +149,19 @@ public final class ImageLoader {
         loadPhoto(null,client.server(),asset,target,true,false);
         Object expected=target.getTag();
         executor.execute(()->{
-            try{AssetSummary upgraded=withFullPreview(asset,client.asset(asset.assetId()));
-                main.post(()->{if(!closed&&java.util.Objects.equals(expected,target.getTag()))loadPhoto(client,client.server(),upgraded,target,true,true);});
-            }catch(Exception ignored){/* Legacy PC unavailable: retain the cached still. */}
+            BooleanSupplier active=()->!closed&&networkAvailable&&shared(client.server(),asset);
+            AssetSummary upgraded;
+            try{
+                upgraded=PhotoTransfer.withRetry(active,()->{},retry->
+                    withFullPreview(asset,PhotoTransfer.network(()->client.asset(asset.assetId()))));
+            }catch(Exception unavailable){
+                upgraded=asset;
+            }
+            AssetSummary display=upgraded;
+            main.post(()->{
+                if(active.getAsBoolean()&&java.util.Objects.equals(expected,target.getTag()))
+                    loadPhoto(client,client.server(),display,target,true,true);
+            });
         });
     }
     static AssetSummary withFullPreview(AssetSummary asset,app.nikkisync.mobile.model.Models.AssetDetail detail){
@@ -231,11 +244,17 @@ public final class ImageLoader {
         if(allowNetwork&&!shared(server,asset)){loadPhoto(null,server,asset,target,preview,false);return;}
         if(closed)return;
         String identity=server.serverId()+":"+server.tlsFingerprintSha256()+":"+asset.assetId();
-        String key=(preview?"preview:":"thumbnail:")+(preview?PhotoCacheKey.preview(server,asset):PhotoCacheKey.thumbnail(server,asset));
+        String thumbnailKey="thumbnail:"+PhotoCacheKey.thumbnail(server,asset);
+        String key=preview?"preview:"+PhotoCacheKey.preview(server,asset):thumbnailKey;
         boolean same=identity.equals(target.getTag(R.id.photo_source_identity));boolean bound=key.equals(target.getTag())&&target.getDrawable()!=null;
         target.setTag(R.id.photo_source_asset_id,asset.assetId());target.setTag(R.id.photo_source_identity,identity);target.setTag(key);
         Bitmap memory=cache.get(key);if(memory!=null){target.setImageBitmap(memory);return;}
-        if(bound)return;if(!same)target.setImageDrawable(null);
+        if(bound&&!preview)return;
+        if(!same)target.setImageDrawable(null);
+        if(preview&&target.getDrawable()==null){
+            Bitmap thumbnail=cache.get(thumbnailKey);
+            if(thumbnail!=null)target.setImageBitmap(thumbnail);
+        }
         executor.execute(()->{
             boolean acquired=false;
             try{
@@ -252,12 +271,27 @@ public final class ImageLoader {
                     if(bitmap==null){
                         ensureLocalThumbnail(server,asset,true);
                         if(preview){
-                            Bitmap small=photos.readThumbnail(server,asset);if(small!=null){show(target,key,small);}
+                            Bitmap small=cache.get(thumbnailKey);
+                            if(small==null)small=photos.readThumbnail(server,asset);
+                            if(small!=null&&!bound)show(target,key,small);
                             bitmap=photos.readPreview(server,asset);
                             if(bitmap==null&&allowNetwork&&networkAvailable&&client!=null){
-                                File temp=downloadPhoto(client,asset,true,0);
-                                try{if(!shared(server,asset))return;photos.storePreview(server,asset,temp,()->shared(server,asset));if(!photos.thumbnail(server,asset).isFile())photos.storeThumbnail(server,asset,temp,true,()->shared(server,asset));bitmap=photos.readPreview(server,asset);}
-                                finally{temp.delete();}
+                                try {
+                                    File temp=downloadPhoto(client,asset,true,0);
+                                    try {
+                                        if(!shared(server,asset))return;
+                                        photos.storePreview(server,asset,temp,()->shared(server,asset));
+                                        if(!photos.thumbnail(server,asset).isFile())photos.storeThumbnail(server,asset,temp,true,()->shared(server,asset));
+                                        bitmap=photos.readPreview(server,asset);
+                                    }finally{temp.delete();}
+                                }catch(IOException unavailable){
+                                    if(!bound&&small==null&&!java.util.Objects.equals(PhotoCacheKey.resource(asset,false),PhotoCacheKey.resource(asset,true))
+                                            &&networkAvailable&&!closed&&shared(server,asset)&&ensureThumbnail(client,server,asset,true,0)){
+                                        Bitmap fallback=photos.readThumbnail(server,asset);
+                                        if(fallback!=null&&shared(server,asset))show(target,key,fallback);
+                                    }
+                                    return;
+                                }
                             }
                         }else{
                             bitmap=photos.readThumbnail(server,asset);
@@ -294,23 +328,28 @@ public final class ImageLoader {
         return true;
     }
     private File downloadPhoto(NikkiSyncClient client,AssetSummary asset,boolean preview,long ticket)throws Exception{
-        if(!networkAvailable||closed)throw new java.io.IOException("Offline");
-        String resource=PhotoCacheKey.resource(asset,preview);if(resource==null)throw new java.io.IOException("No photo resource");
-        HttpsURLConnection connection=photoSource.open(client,asset,resource);File temp=null;
-        try{
-            if(ticket!=0){if(ticket!=warmGeneration.get())throw new java.io.IOException("Cancelled");warmConnection=connection;}
-            connection.setConnectTimeout(3000);connection.setReadTimeout(8000);
-            if(connection.getResponseCode()!=200)throw new java.io.IOException("Photo request failed");
-            temp=File.createTempFile("photo-download-",".part",diskDir);MessageDigest digest=MessageDigest.getInstance("SHA-256");long total=0,deadline=System.currentTimeMillis()+(preview?60000:30000);
-            try(InputStream in=connection.getInputStream();FileOutputStream out=new FileOutputStream(temp)){
-                byte[] buffer=new byte[64*1024];int n;while((n=in.read(buffer))!=-1){
-                    if(closed||!networkAvailable||Thread.currentThread().isInterrupted()||ticket!=0&&ticket!=warmGeneration.get())throw new java.io.IOException("Cancelled");
-                    total+=n;if(total>256L*1024*1024||System.currentTimeMillis()>deadline)throw new java.io.IOException("Photo transfer limit");out.write(buffer,0,n);digest.update(buffer,0,n);
-                }
-            }
-            String expected=PhotoCacheKey.contentHash(asset,preview);if(expected!=null&&!expected.equals(hex(digest.digest())))throw new java.io.IOException("Photo changed during transfer");
-            File result=temp;temp=null;return result;
-        }finally{connection.disconnect();if(ticket!=0&&warmConnection==connection)warmConnection=null;if(temp!=null)temp.delete();}
+        String resource=PhotoCacheKey.resource(asset,preview);
+        if(resource==null)throw new IOException("No photo resource");
+        BooleanSupplier active=()->!closed&&shared(client.server(),asset)
+                &&(ticket==0||(networkAvailable&&ticket==warmGeneration.get()));
+        var spec = new PhotoTransfer.Spec(PhotoCacheKey.contentHash(asset, preview), -1,
+                256L * 1024 * 1024, preview ? 60_000 : 30_000, false);
+        File temp = File.createTempFile("photo-download-", ".part", diskDir);
+        boolean completed = false;
+        try {
+            PhotoTransfer.download(() -> {
+                HttpsURLConnection connection = photoSource.open(client, asset, resource);
+                if(ticket!=0)warmConnection=connection;
+                connection.setConnectTimeout(3000);connection.setReadTimeout(8000);
+                return connection;
+            }, spec, active, "下载照片预览", TaskProgress.NONE, connection -> {}, () -> new FileOutputStream(temp));
+            completed = true;
+            return temp;
+        } finally {
+            // Only the single offline cache executor registers a warm connection.
+            if (ticket != 0) warmConnection = null;
+            if (!completed) temp.delete();
+        }
     }
     private static String fileHash(File file)throws Exception{MessageDigest digest=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(file)){byte[] buffer=new byte[65536];int n;while((n=in.read(buffer))!=-1)digest.update(buffer,0,n);}return hex(digest.digest());}
     private static String hex(byte[] bytes){char[] digits="0123456789abcdef".toCharArray(),out=new char[bytes.length*2];for(int i=0;i<bytes.length;i++){out[2*i]=digits[(bytes[i]&255)>>>4];out[2*i+1]=digits[bytes[i]&15];}return new String(out);}

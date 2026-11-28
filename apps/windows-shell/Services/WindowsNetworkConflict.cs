@@ -109,25 +109,26 @@ public static class WindowsNetworkConflict
         finally{Release(connections);Release(manager);}
         return categories.Count==1?categories.Single():0;
     }
-    public static NetworkConflictStatus Inspect(NetworkAuthorizationPlan plan,string host)
+    public static NetworkConflictStatus Inspect(NetworkAuthorizationPlan plan,string host,bool includeMiniProgram = false)
     {
         var profile=ProfileForHost(host);if(profile is not (2 or 4))return new(profile,0,0,false);
         var policy=Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FwPolicy2")!)!;
         try
         {
-            var summary=NetworkConflictRepair.Inspect(new WindowsConflictRules(policy).Read(),plan,profile);
+            var summary=NetworkConflictRepair.Inspect(new WindowsConflictRules(policy).Read(),plan,profile,includeMiniProgram);
             bool writable=(int)((dynamic)policy).LocalPolicyModifyState==0&&!(bool)((dynamic)policy).BlockAllInboundTraffic[profile];
             return new(profile,summary.Conflicts,writable?summary.Repairable:0,writable);
         }
         finally{Release(policy);}
     }
-    public static ProcessStartInfo Elevation(string executable,NetworkAuthorizationPlan plan,string host,bool restore)
+    public static ProcessStartInfo Elevation(string executable,NetworkAuthorizationPlan plan,string host,bool restore,bool includeMiniProgram = false)
     {
         var info=new ProcessStartInfo(executable){UseShellExecute=true,Verb="runas",WorkingDirectory=Path.GetDirectoryName(executable)!};
         foreach(var value in new[]{"--repair-network",plan.Program,plan.LocalPorts,host,restore?"restore":"repair"})info.ArgumentList.Add(value);
+        if (includeMiniProgram) info.ArgumentList.Add(NetworkAuthorization.IncludeMiniProgramArgument);
         return info;
     }
-    public static int RunHelper(string program,string port,string host,string operation)
+    public static int RunHelper(string program,string port,string host,string operation,bool includeMiniProgram = false)
     {
         if(operation is not ("repair" or "restore")||!int.TryParse(port,out var number))return 3;
         object? policy=null;
@@ -136,6 +137,7 @@ public static class WindowsNetworkConflict
             var plan=NetworkAuthorizationPlan.Create(program,number);
             using var metadata=Assembly.GetExecutingAssembly().GetManifestResourceStream(RuntimePayload.ManifestResource)??throw new InvalidDataException();
             var manifest=JsonSerializer.Deserialize<PayloadManifest>(metadata)??throw new InvalidDataException();
+            NetworkAuthorization.RequireMiniProgramPayload(manifest, includeMiniProgram);
             using var verified=NetworkAuthorization.ValidateBackend(plan.Program,manifest.Files.Single(file=>file.Path=="runtime/NikkiSync-PC-service.exe"));
             var profile=ProfileForHost(host);if(profile is not (2 or 4))return 411;
             policy=Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FwPolicy2")!)!;
@@ -143,12 +145,13 @@ public static class WindowsNetworkConflict
             var rules=new WindowsConflictRules(policy);var journal=new ProtectedConflictJournal(plan);
             if(operation=="restore")
             {
-                var restored=NetworkConflictRepair.Restore(rules,journal,plan);
+                var restored=NetworkConflictRepair.Restore(rules,journal,plan,includeMiniProgram);
                 return journal.Load().Count>0?415:restored>0?414:416;
             }
-            var authorization=NetworkAuthorization.RunHelper(program,port,"allow");if(authorization is not (0 or 8))return authorization;
-            var count=NetworkConflictRepair.Repair(rules,journal,plan,profile);
-            var remaining=NetworkConflictRepair.Inspect(rules.Read(),plan,profile).Conflicts;
+            var authorization=NetworkAuthorization.ApplyConnectionRules(policy,plan,includeMiniProgram,false);
+            if(authorization is not (0 or 8))return authorization;
+            var count=NetworkConflictRepair.Repair(rules,journal,plan,profile,includeMiniProgram);
+            var remaining=NetworkConflictRepair.Inspect(rules.Read(),plan,profile,includeMiniProgram).Conflicts;
             return remaining>0?413:count>0?410:417;
         }
         catch(UnauthorizedAccessException){return 5;}

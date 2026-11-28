@@ -11,6 +11,79 @@ import { ResourceClassifier } from '../src/scanner/ResourceClassifier.js'
 import { ScannerService } from '../src/scanner/ScannerService.js'
 import { ScannerWatcher } from '../src/scanner/ScannerWatcher.js'
 
+test('a legacy path conflict preserves the old record while startup indexes other photos', async () => {
+  const root=await mkdtemp(path.join(os.tmpdir(),'nikkisync-index-conflict-')),game=path.join(root,'InfinityNikki')
+  const folder=path.join(game,'X6Game','Saved','GamePlayPhotos','30003','NikkiPhotos_HighQuality')
+  await mkdir(folder,{recursive:true});await writeFile(path.join(game,'InfinityNikki.exe'),'')
+  const conflict=path.join(folder,'2026_11_02_23_23_37_8697014.jpeg'),other=path.join(folder,'2026_11_02_23_24_37_8697015.jpeg')
+  await writeFile(conflict,'current image');await writeFile(other,'another image')
+  const database=new DatabaseManager(':memory:');database.initialize(await readFile(path.resolve('packages/database/migrations/0001_initial.sql'),'utf8'));const assets=new AssetRepository(database)
+  assets.reconcile({assetId:'legacy-owner',assetType:'photo',uid:'30003',discoveredAt:'2026-01-01T00:00:00Z',metadata:{camera:{exposure:0.8}},resources:[{resourceId:'legacy-resource',assetId:'legacy-owner',role:'source_high_quality',fileName:path.basename(conflict),sourcePath:conflict,pathKey:toPathKey(conflict),mimeType:'image/jpeg',fileExt:'.jpeg',sizeBytes:3,sha256:'a'.repeat(64)}]})
+  const scanner=new ScannerService(database,{startingPaths:[game],runningExecutablePaths:[],watcher:false,stability:{pollIntervalMs:0,stableChecks:1,maxWaitMs:1000}})
+  try {
+    const first=await scanner.start()
+    assert.equal(scanner.getStatus().status,'running');assert.equal(first.errors.length,1)
+    assert.equal(assets.getById('legacy-owner')?.asset_state,'deleted','ambiguous record is hidden without deleting its metadata')
+    assert.equal(JSON.parse(String(assets.getById('legacy-owner')?.metadata_json)).camera.exposure,0.8)
+    assert.equal(database.connection.prepare('SELECT asset_id FROM resources WHERE path_key=?').get(toPathKey(conflict))?.asset_id,'legacy-owner')
+    assert.ok(database.connection.prepare('SELECT 1 FROM resources WHERE path_key=?').get(toPathKey(other)))
+    assert.equal(await readFile(conflict,'utf8'),'current image')
+    const again=await scanner.fullScan();assert.equal(again.errors.length,1)
+    assert.equal(assets.getById('legacy-owner')?.asset_state,'deleted')
+  } finally {await scanner.stop();database.close();await rm(root,{recursive:true,force:true})}
+})
+
+test('an exact screenshot copy stays visible until its native photo is ready in the index', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'nikkisync-screen-conflict-'))
+  const game = path.join(root, 'InfinityNikki')
+  const nativeFolder = path.join(game, 'X6Game/Saved/GamePlayPhotos/30003/NikkiPhotos_HighQuality')
+  const screenFolder = path.join(game, 'X6Game/ScreenShot')
+  const name = '2026_03_08_17_56_20_6410084.jpeg'
+  const native = path.join(nativeFolder, name), screenshot = path.join(screenFolder, name)
+  const bytes = 'matching image'
+  await mkdir(nativeFolder, { recursive: true })
+  await mkdir(screenFolder, { recursive: true })
+  await writeFile(path.join(game, 'InfinityNikki.exe'), '')
+  await writeFile(native, bytes)
+  await writeFile(screenshot, bytes)
+  const database = new DatabaseManager(':memory:')
+  database.initialize(await readFile(path.resolve('packages/database/migrations/0001_initial.sql'), 'utf8'))
+  const assets = new AssetRepository(database)
+  const scanner = new ScannerService(database, { startingPaths: [game], runningExecutablePaths: [], watcher: false })
+  const visible = () => database.connection.prepare(`
+    SELECT r.source_path FROM resources r JOIN assets a USING (asset_id)
+    WHERE a.asset_state = 'ready' AND r.stable_state = 'stable'
+  `).all().map(row => row.source_path)
+  try {
+    assets.reconcile({
+      assetId: 'legacy-owner', assetType: 'photo', uid: '30003', discoveredAt: '2026-01-01T00:00:00Z',
+      resources: [{
+        resourceId: 'legacy-resource', assetId: 'legacy-owner', role: 'source_high_quality', fileName: name,
+        sourcePath: native, pathKey: toPathKey(native), mimeType: 'image/jpeg', fileExt: '.jpeg', sizeBytes: 3, sha256: 'a'.repeat(64)
+      }]
+    })
+    assert.equal((await scanner.start()).errors.length, 1)
+    assert.deepEqual(visible(), [screenshot])
+    assert.equal(scanner.verifiedExportCopies().size, 0)
+    assert.equal((await scanner.rescanPath(screenshot)).errors.length, 0)
+    assert.deepEqual(visible(), [screenshot])
+
+    // Simulate a verified repair of the old content identity. A normal rescan can now transfer ownership.
+    database.connection.prepare('UPDATE resources SET size_bytes = ?, sha256 = ? WHERE resource_id = ?')
+      .run(Buffer.byteLength(bytes), createHash('sha256').update(bytes).digest('hex'), 'legacy-resource')
+    assert.equal((await scanner.rescanPath(native)).errors.length, 0)
+    assert.deepEqual(visible(), [native])
+    assert.equal(scanner.verifiedExportCopies().size, 1)
+    assert.deepEqual(visible(), [native])
+    assert.equal(await readFile(screenshot, 'utf8'), bytes)
+    assert.equal(await readFile(native, 'utf8'), bytes)
+  } finally {
+    await scanner.stop()
+    database.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('an installation without photo folders completes an empty scan instead of leaving startup unresolved', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'nikkisync-no-photos-'))
   const game = path.join(root, 'InfinityNikki')

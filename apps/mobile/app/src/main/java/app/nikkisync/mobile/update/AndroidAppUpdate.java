@@ -11,14 +11,10 @@ import app.nikkisync.mobile.BuildConfig;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.URI;
 import java.util.HashSet;
 import java.util.List;
 
 public final class AndroidAppUpdate {
-    private static final URI FEED=URI.create(
-            "https://cnb.cool/nikkisync/icon-packs/-/releases/download/android-update-test/MomoCamera-Android-update.json");
-
     private AndroidAppUpdate(){}
 
     private static AndroidUpdateClient client(Context context)throws IOException {
@@ -28,7 +24,7 @@ public final class AndroidAppUpdate {
     }
 
     public static AndroidUpdateClient.Release check(Context context)throws IOException {
-        return client(context).check(FEED,context.getPackageName(),BuildConfig.VERSION_CODE);
+        return client(context).check(AndroidUpdateClient.PRIMARY_FEED,context.getPackageName(),BuildConfig.VERSION_CODE);
     }
 
     public static File download(Context context,AndroidUpdateClient.Release release,AndroidUpdateClient.Progress progress)throws IOException {

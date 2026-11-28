@@ -5,6 +5,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.net.Uri;
 import android.provider.MediaStore;
+import app.nikkisync.mobile.media.live.DesktopVideoRotation;
 import app.nikkisync.mobile.media.live.LivePhotoRotation;
 import app.nikkisync.mobile.media.live.QuarterTurn;
 import app.nikkisync.mobile.model.Models.AssetSummary;
@@ -33,43 +34,28 @@ public final class MotionVideoSaver {
         progress.update("读取视频信息",0,0);
         MediaResource motion=client.asset(asset.assetId()).motionResource();
         if(motion==null)throw new IOException("这张照片没有动态视频");
-        return saveDownload(context,motion,client.resource(asset.assetId(),motion.resourceId()),degrees,progress,
-            (input,angle,job,safe,update)->LivePhotoRotation.rotateVideoOnly(context,input,angle,job,safe,update));
+        var desktop=DesktopVideoRotation.request(client,asset.assetId(),motion.resourceId(),null,progress);
+        return saveDownload(context,motion,()->client.resource(asset.assetId(),motion.resourceId()),degrees,progress,
+            (input,angle,job,safe,update)->LivePhotoRotation.rotateVideoOnly(context,input,angle,job,safe,update,desktop));
     }
-    static Uri saveDownload(Context context,MediaResource motion,HttpsURLConnection connection,int clockwise,
-                            TaskProgress progress,VideoTransform rotation) throws Exception {
+    static Uri saveDownload(Context context, MediaResource motion, PhotoTransfer.Request<HttpsURLConnection> request,
+                            int clockwise, TaskProgress progress, VideoTransform rotation) throws Exception {
         int degrees=QuarterTurn.normalize(clockwise);
         // Preserve the existing byte-for-byte download/readback path for an unrotated export.
-        if(degrees==0)return OriginalVideoSaver.saveDownload(context.getContentResolver(),motion,connection,progress);
+        if(degrees==0)return OriginalVideoSaver.saveDownload(context.getContentResolver(),motion,request,progress);
         File job=null;AtomicBoolean cleanupSafe=new AtomicBoolean(true);
         try {
             checkCancelled();
             if(!"video/mp4".equals(motion.mimeType())||motion.sizeBytes()<=0)throw new IOException("动态视频不是有效 MP4");
-            if(connection.getResponseCode()!=200)throw new IOException("视频下载失败：HTTP "+connection.getResponseCode());
-            String expected=connection.getHeaderField("X-NikkiSync-SHA256");
-            if(expected==null||!expected.matches("[0-9a-fA-F]{64}"))throw new IOException("电脑未返回有效视频校验值");
-            if(motion.sha256()!=null&&!motion.sha256().isEmpty()&&!expected.equalsIgnoreCase(motion.sha256()))
-                throw new IOException("视频版本发生变化，请刷新后重试");
             job=Files.createTempDirectory(context.getCacheDir().toPath(),"nikkisync_video_").toFile();
             File input=new File(job,"source.mp4");
-            MessageDigest hash=MessageDigest.getInstance("SHA-256");long received=0;int last=-1;byte[] buffer=new byte[128*1024];
-            progress.update("下载视频",0,motion.sizeBytes());
-            try(InputStream in=connection.getInputStream();OutputStream out=new BufferedOutputStream(Files.newOutputStream(input.toPath()))) {
-                int n;while((n=in.read(buffer))!=-1){
-                    checkCancelled();received+=n;if(received>motion.sizeBytes())throw new IOException("视频长度与电脑记录不一致");
-                    hash.update(buffer,0,n);out.write(buffer,0,n);
-                    int percent=(int)(received*100.0/motion.sizeBytes());
-                    if(percent!=last){last=percent;progress.update("下载视频",received,motion.sizeBytes());}
-                }
-            }
-            if(received!=motion.sizeBytes()||!expected.equalsIgnoreCase(Hex.lower(hash.digest())))throw new IOException("视频下载校验失败");
+            PhotoTransfer.downloadResource(request, motion, input, "下载视频", progress);
             checkCancelled();progress.update("旋转视频",0,0);
             File output=rotation.rotate(input,degrees,job,cleanupSafe,value->progress.update("旋转视频",value,100));
             if(!cleanupSafe.get())throw new IOException("视频编码器尚未停止，未发布到相册");
             if(output==null||output.equals(input)||!output.isFile()||output.length()==0)throw new IOException("未生成旋转后的视频");
             return publish(context.getContentResolver(),output,motion.fileName(),degrees,progress);
         } finally {
-            connection.disconnect();
             if(job!=null&&cleanupSafe.get())try(var paths=Files.walk(job.toPath())) {
                 for(var path:paths.sorted(Comparator.reverseOrder()).collect(java.util.stream.Collectors.toList()))try{Files.deleteIfExists(path);}catch(IOException ignored){}
             } catch(IOException ignored){}

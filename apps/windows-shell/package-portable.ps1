@@ -1,4 +1,4 @@
-param([string]$OutputDirectory = 'release\NikkiSync-Portable', [string]$BunExecutable = 'bun', [string]$DesktopVersion = '1.0.39', [long]$DesktopBuild = 2026111107, [switch]$IncludeWeChatLiveTools, [switch]$IncludeWeChatMotionTools, [ValidateSet('AppOnly', 'AppAndMiniProgram')][string]$ClientEdition = 'AppAndMiniProgram', [scriptblock]$WindowsSigner, [string]$LocalDecoderDll, [string]$FullIconPack)
+param([string]$OutputDirectory = 'release\NikkiSync-Portable', [string]$BunExecutable = 'bun', [string]$DesktopVersion = '1.0.39', [long]$DesktopBuild = 2026111107, [switch]$IncludeWeChatLiveTools, [switch]$IncludeWeChatMotionTools, [ValidateSet('AppOnly', 'AppAndMiniProgram')][string]$ClientEdition = 'AppAndMiniProgram', [scriptblock]$WindowsSigner, [string]$LocalDecoderDll, [string]$FullIconPack, [switch]$SharedWeChatPort)
 
 $ErrorActionPreference = 'Stop'
 
@@ -21,7 +21,9 @@ function Invoke-WindowsSigning([string]$Path) {
   }
 }
 if ($ClientEdition -eq 'AppOnly' -and ($IncludeWeChatLiveTools -or $IncludeWeChatMotionTools)) { throw 'App-only edition must not contain WeChat media tools.' }
+if ($ClientEdition -eq 'AppOnly' -and $SharedWeChatPort) { throw 'A shared WeChat port requires the Mini Program edition.' }
 $appOnlyDefine = if ($ClientEdition -eq 'AppOnly') { 'true' } else { 'false' }
+$sharedWeChatDefine = if ($SharedWeChatPort) { 'true' } else { 'false' }
 $workspace = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $xdeltaTool = Join-Path $workspace 'assets\tools\xdelta3\xdelta3.exe'
 if ((Get-FileHash -LiteralPath $xdeltaTool -Algorithm SHA256).Hash -ne '732980D52F9220DC81817CCDD0C295EADCE8A0048A24C2A771A73F791AC824E9') {
@@ -67,7 +69,7 @@ try {
   try {
     $compilerRuntime = @()
     if ($BunExecutable -ne 'bun') { $compilerRuntime = @("--compile-executable-path=$BunExecutable") }
-    & $BunExecutable build --compile --compile-exec-argv="--smol" --target=bun-windows-x64-baseline "--define=NIKKISYNC_APP_ONLY=$appOnlyDefine" @compilerRuntime --windows-hide-console --windows-icon (Join-Path $PSScriptRoot 'Assets\service.ico') --windows-title=NikkiSyncPCService --windows-description=InfinityNikkiPhotoSyncBackgroundService --outfile (Join-Path $payload 'runtime\NikkiSync-PC-service.exe') src/windows-app.ts
+    & $BunExecutable build --compile --compile-exec-argv="--smol" --target=bun-windows-x64-baseline "--define=NIKKISYNC_APP_ONLY=$appOnlyDefine" "--define=NIKKISYNC_WECHAT_SHARED_PORT=$sharedWeChatDefine" @compilerRuntime --windows-hide-console --windows-icon (Join-Path $PSScriptRoot 'Assets\service.ico') --windows-title=NikkiSyncPCService --windows-description=InfinityNikkiPhotoSyncBackgroundService --outfile (Join-Path $payload 'runtime\NikkiSync-PC-service.exe') src/windows-app.ts
     if ($LASTEXITCODE -ne 0) { throw 'Service compilation failed.' }
   } finally { Pop-Location }
   if ($WindowsSigner) { Invoke-WindowsSigning (Join-Path $payload 'runtime\NikkiSync-PC-service.exe') }

@@ -8,6 +8,18 @@ const LEGACY_GALLERY_ITEMS = 500;
 const MAX_GALLERY_ITEMS = 2048;
 const MAX_EXTENDED_BROWSE_REQUESTS = 2432;
 const CONNECTED_SESSION_MS = 60 * 60 * 1000;
+const INTERRUPTED = '连接中断，传输未完成。';
+const PHOTO_TRANSFER_TIMEOUT_MS = 120000;
+const PHOTO_RETRY_DELAY_MS = 500;
+const PHOTO_WINDOW_BYTES = 128 * 1024;
+const MAX_PHOTO_RESUMES = 16;
+const photoRead = kind => kind === 'original' || kind === 'export';
+const SOCKET_ERROR_REASONS = [
+  [/permission denied|operation not permitted|local network (?:access )?(?:denied|prohibited)|\b(?:EACCES|EPERM)\b/i, 'permission'],
+  [/no route to host|(?:network|host) (?:is )?unreachable|\b(?:ENETUNREACH|EHOSTUNREACH)\b/i, 'unreachable'],
+  [/connection refused|\bECONNREFUSED\b/i, 'refused'],
+  [/timed out|\b(?:timeout|ETIMEDOUT)\b/i, 'timeout'],
+];
 function isBrowseRequest(kind,action) {
   return kind === 'list' || kind === 'browse' || kind === 'get' || kind === 'refresh' || kind==='inspiration'&&action==='galleryPreviewKeys';
 }
@@ -81,53 +93,153 @@ function createGalleryDecoder(onFrame, totalLimit = MAX_TOTAL) {
 function connectGallery(wxApi, config, hooks) {
   let socket, peer, decoder, checked, key, resumeKey, timer, deadline, stopped = false, stage = 0, serial = 0, request, canDownload = false,liveProfile=false,epoch=0,quota=0,received=0,suspended=false,targetIndex=0,dialResuming=false;
   let browseBudget = 0, browseQuota = 0, capabilitiesRead = false, galleryLimit = LEGACY_GALLERY_ITEMS;
-  let expiresAt, extendedDeadline = false, galleryCache = false;
+  let expiresAt, extendedDeadline = false, galleryCache = false, liveArchive = false, windowedPhotos = false;
+  let waiting, recoveringPhoto;
+  const dialFailures = [];
+  // Keep numeric codes and fixed categories only. Raw errors can contain LAN addresses.
+  const recordDialFailure = (phase, event, error) => {
+    const value = error?.errno ?? error?.errCode ?? error?.errNo;
+    const code = typeof value === 'number' || typeof value === 'string' ? String(value) : '';
+    const message = error?.errMsg ?? error?.message;
+    const reason = typeof message === 'string' ? SOCKET_ERROR_REASONS.find(([pattern]) => pattern.test(message.slice(0, 512)))?.[1] : undefined;
+    dialFailures.push({ phase, event, ...(/^-?\d{1,10}$/.test(code) ? { code } : {}), ...(reason ? { reason } : {}) });
+  };
   const scheduleDeadline = () => {
     clearTimeout(deadline);
     deadline = setTimeout(() => fail(), Math.max(1, expiresAt - Date.now()));
   };
-  const detach = () => { ++epoch;clearTimeout(timer);timer=null;decoder?.close();peer?.close();decoder=null;peer=null;stage=0;serial=0;
-    const pending=request;request=null;if(pending?.image)pending.image.fill(0);const old=socket;socket=null;try{old?.close();}catch(_){}return pending; };
+  const discardPartial = photo => {
+    if (photo?.partial) { photo.partial.image.fill(0); photo.partial = null; }
+  };
+  const detach = keepPhoto => { ++epoch;clearTimeout(timer);timer=null;decoder?.close();peer?.close();decoder=null;peer=null;stage=0;serial=0;
+    if (request?.photoRetry !== keepPhoto) discardPartial(request?.photoRetry);
+    if (recoveringPhoto !== keepPhoto) discardPartial(recoveringPhoto);
+    request?.image?.fill(0);const pending=[request,waiting,recoveringPhoto];request=null;waiting=null;recoveringPhoto=null;
+    const old=socket;socket=null;try{old?.close();}catch(_){}return pending; };
+  const notifyInterrupted = ([active, queued, photo], message, queuedMessage = message) => {
+    active?.done({status:'failed',message});
+    queued?.done({status:'failed',message:queuedMessage});
+    photo?.done({status:'failed',message});
+  };
   const cleanup = () => {const pending=detach();clearTimeout(deadline);key?.fill(0);resumeKey?.fill(0);resumeKey=null;key=null;checked=null;config=null;return pending;};
   const progress=message=>{try{hooks.progress?.(message);}catch(_){}};
-  const fail = code => { if (stopped) return;const phase=code||(stage===0?'C02':stage===1?'C03':request?.kind==='session'?'C04':'C05');stopped = true;const expired=checked&&Date.now()>=expiresAt,pending=cleanup();
+  const fail = (code, message = INTERRUPTED) => { if (stopped) return;const phase=code||(stage===0?'C02':stage===1?'C03':request?.kind==='session'?'C04':'C05');stopped = true;const expired=checked&&Date.now()>=expiresAt,pending=cleanup();
     const reasons={C01:'安全接口未就绪',C02:'未连上电脑',C03:'密钥握手未完成',C04:'会话确认未完成',C05:'数据校验未通过',C06:'页面初始化失败',C07:'本次连接已达到请求上限'};
-    if (hooks.failed) hooks.failed(expired?'连接已过期，请在电脑生成新浏览码。':'连接已关闭（'+phase+'：'+reasons[phase]+'）。请在电脑生成新连接码后重试。'); if (pending) pending.done({ status: 'failed', message: '传输中断或校验失败。' }); };
+    if (hooks.failed) hooks.failed(expired?'连接已过期，请在电脑生成新浏览码。':'连接已关闭（'+phase+'：'+reasons[phase]+'）。请在电脑生成新连接码后重试。',
+      !expired && dialFailures.length ? { attempts: dialFailures.slice() } : undefined);
+    notifyInterrupted(pending,expired?'连接已过期。':message,expired?'连接已过期。':INTERRUPTED); };
   const close = () => { if (!stopped) { stopped = true; cleanup(); } };
   const recoverable=()=>!stopped&&!!resumeKey&&Date.now()<expiresAt&&quota<MAX_REQUESTS;
-  const suspend=()=>{if(!recoverable()){close();return false;}suspended=true;const pending=detach();pending?.done({status:'failed',message:'传输已暂停，请回到前台后重试。'});return true;};
-  const transportLost=()=>{if(stopped||suspended)return;
-    if(stage<2&&!request&&targetIndex+1<(checked.hosts||[checked.host]).length&&Date.now()<expiresAt){
-      const next=targetIndex+1,resuming=dialResuming;detach();dial(resuming,next);return;
+  const suspend=()=>{if(!recoverable()){close();return false;}suspended=true;notifyInterrupted(detach(),'传输已暂停，请回到前台后重试。');return true;};
+  const retryPhoto = message => {
+    // A recovery handshake and the replay must both fit in the existing session quota.
+    if (recoveringPhoto || quota > MAX_REQUESTS - 2) return false;
+    const active = request?.photoRetry;
+    const queued = photoRead(waiting?.kind) ? waiting : null;
+    if (!active && !queued) return false;
+    const photo = active || {...queued,until:Date.now()+PHOTO_TRANSFER_TIMEOUT_MS,attempts:0};
+    if (Date.now() + PHOTO_RETRY_DELAY_MS >= Math.min(photo.until, expiresAt)) return false;
+    // After the first retry, a new connection must have contributed verified bytes.
+    if (photo.attempts && (!windowedPhotos || photo.attempts >= MAX_PHOTO_RESUMES ||
+        !request.image || request.received <= request.startOffset)) return false;
+    if (windowedPhotos && active && request.image && request.received > 0) {
+      photo.partial = {image:request.image, received:request.received, hash:request.hash, mime:request.mime};
+      request.image = null;
     }
-    if(!recoverable()){fail();return;}suspended=true;const pending=detach();hooks.disconnected?.();pending?.done({status:'failed',message:'连接暂时中断，请重试。'});};
+    photo.attempts++;
+
+    const [interrupted, pending] = detach(photo);
+    recoveringPhoto = photo;
+    timer = setTimeout(() => dial(true), PHOTO_RETRY_DELAY_MS);
+    try { hooks.retryingPhoto?.(photo.partial ? Math.floor(100*photo.partial.received/photo.partial.image.length) : undefined); } catch (_) {}
+    notifyInterrupted([active ? null : interrupted, queued ? null : pending],message,INTERRUPTED);
+    return true;
+  };
+  const transportLost=(event,error)=>{if(stopped||suspended)return;
+    if (stage < 2) recordDialFailure(stage === 0 ? 'tcp' : 'handshake', event, error);
+    if(stage<2&&!request&&targetIndex+1<(checked.hosts||[checked.host]).length
+      &&Date.now()<Math.min(expiresAt,recoveringPhoto?.until??Infinity)){
+      const next=targetIndex+1,resuming=dialResuming;
+      const pending=detach(recoveringPhoto);recoveringPhoto=pending[2];dial(resuming,next);return;
+    }
+    let message=event==='timeout'?'接收数据超时。':INTERRUPTED;
+    if (recoveringPhoto || request?.photoRetry?.attempts) message='原图重试失败。'+message;
+    const partial = request?.photoRetry?.partial || recoveringPhoto?.partial;
+    const transfer = photoRead(request?.kind) && request.image ? request : partial;
+    if (transfer) message+=' 已接收 '+Math.floor(100*transfer.received/transfer.image.length)+'%。';
+    if(!recoverable()){fail(undefined,message);return;}
+    if(retryPhoto(message))return;
+    suspended=true;const pending=detach();hooks.disconnected?.();notifyInterrupted(pending,message,INTERRUPTED);};
   const send = value => { const packet = frame(peer.encrypt(encode(value))); socket.write(packet.buffer); };
-  const complete = result => { const done = request.done; if (result.status !== 'ok' && request.image) request.image.fill(0); request = null; clearTimeout(timer);try{done(result);}catch(_){fail('C06');} };
-  const start = (kind, data, done, progress) => {
-    if (stopped || suspended || stage !== 2 || request || typeof done !== 'function') throw new Error('Gallery unavailable');
+  const complete = result => {
+    const finished = request, next = waiting;
+    if (result.status !== 'ok') finished.image?.fill(0);
+    discardPartial(finished.photoRetry);
+    request = null;
+    waiting = null;
+    clearTimeout(timer);
+    try {
+      if (next) {
+        try { start(next.kind,next.data,next.done,next.progress); }
+        catch (_) { next.done({status:'failed',message:'请求暂时不可用，请重试。'}); }
+      }
+      finished.done(result);
+    } catch (_) { result.image?.fill(0); fail('C06'); }
+  };
+  const start = (kind, data, done, progress, priority, retry) => {
+    const background = priority === 'thumbnail' || priority === 'prefetch';
+    if (stopped || suspended || stage !== 2 || typeof done !== 'function') throw new Error('Gallery unavailable');
+    if (request) {
+      if (background) return false;
+      // Only queue behind one small browse or preview request. Uploads send their body immediately.
+      if (!request.background || waiting || kind==='inspirationUpload') throw new Error('Gallery unavailable');
+      waiting = {kind,data,done,progress};
+      return true;
+    }
     if (Date.now() >= expiresAt) { fail(); throw new Error('Gallery expired'); }
-    if (browseBudget && isBrowseRequest(kind,data.action)) {
+    const browse = browseBudget && isBrowseRequest(kind,data.action);
+    const remaining = browse ? browseBudget-browseQuota : MAX_REQUESTS-quota;
+    if (background && remaining <= (priority === 'prefetch' ? 32 : 0)) {
+      done({status:'failed',message:'本次连接的预览请求已达上限。'});
+      return true;
+    }
+    if (browse) {
       if (browseQuota >= browseBudget) { fail('C07'); throw new Error('Gallery browse quota exhausted'); }
       browseQuota++;
     } else {
       if (quota >= MAX_REQUESTS) { fail('C07'); throw new Error('Gallery quota exhausted'); }
       quota++;
     }
-    request = Object.assign({ kind, req: ++serial, done, progress }, data); timer = setTimeout(transportLost, ['motion','live'].includes(kind)?480000:['original','export','reference','inspirationUpload'].includes(kind) ? 120000 : 20000);
-    try { send(Object.assign({ kind, req: serial }, data)); } catch (_) { fail(); }
+    const photo = photoRead(kind);
+    const until = retry?.until ?? (photo ? Date.now() + PHOTO_TRANSFER_TIMEOUT_MS : recoveringPhoto?.until);
+    const timeout = ['motion','live'].includes(kind) ? 480000
+      : photo || ['reference','inspirationUpload'].includes(kind) ? PHOTO_TRANSFER_TIMEOUT_MS : 20000;
+    request = Object.assign({ kind, req: ++serial, done, progress, background }, data);
+    const command = Object.assign({ kind, req: serial }, data);
+    if (photo) {
+      request.photoRetry = retry || {kind,data,done,progress,until,attempts:0};
+      if (windowedPhotos) {
+        request.startOffset = command.offset = retry?.partial?.received ?? 0;
+        if (command.offset) command.sha256 = retry.partial.hash;
+      }
+    }
+    timer = setTimeout(() => transportLost('timeout'), Math.max(1, Math.min(timeout, (until??Infinity)-Date.now())));
+    try { send(command); }
+    catch (error) { if(photo||recoveringPhoto)transportLost('write-error',error);else fail(); }
+    return true;
   };
-  const channel = { close, list(offset, done) { if (!Number.isInteger(offset) || offset < 0 || offset > galleryLimit) throw new Error('Offset'); start('list', { offset }, done); },
+  const channel = { close, list(offset, done, priority) { if (!Number.isInteger(offset) || offset < 0 || offset > galleryLimit) throw new Error('Offset'); return start('list', { offset }, done, undefined, priority); },
     refresh(done) { if(!canDownload) throw new Error('Refresh unavailable'); start('refresh', {}, done); },
-    preview(id, done) { if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) throw new Error('Photo id'); start('get', { id }, done); },
+    preview(id, done, priority) { if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) throw new Error('Photo id'); return start('get', { id }, done, undefined, priority); },
     original(id, done, progress) { if (!canDownload || typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) throw new Error('Original unavailable'); start('original', { id }, done, progress); },
     metadata(id, done) { if (!canDownload || typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) throw new Error('Metadata unavailable'); start('metadata', { id }, done); } };
-  channel.browse=(offset,query,done)=>{if(!canDownload||!Number.isInteger(offset)||offset<0||offset>galleryLimit)throw new Error('Browse unavailable');validateBrowseQuery(query);start('browse',{offset,query},done);};
-  channel.previewCacheKeys=(ids,done)=>{
+  channel.browse=(offset,query,done,priority)=>{if(!canDownload||!Number.isInteger(offset)||offset<0||offset>galleryLimit)throw new Error('Browse unavailable');validateBrowseQuery(query);return start('browse',{offset,query},done,undefined,priority);};
+  channel.previewCacheKeys=(ids,done,priority)=>{
     if(!galleryCache){done();return;}
-    start('inspiration',{action:'galleryPreviewKeys',input:{ids}},result=>{
+    return start('inspiration',{action:'galleryPreviewKeys',input:{ids}},result=>{
       const keys=result.value?.keys;
       done(result.status==='ok'&&Array.isArray(keys)&&keys.length===ids.length&&keys.every(stableKey)?keys:undefined);
-    });
+    },undefined,priority);
   };
   channel.cachedDetails=(id,version,done)=>{
     if(!galleryCache){channel.metadata(id,done);return;}
@@ -216,7 +328,23 @@ function connectGallery(wxApi, config, hooks) {
   };
   channel.interrupt=()=>{const retained=suspend();if(retained)hooks.disconnected?.();return retained;};
   channel.resume=()=>{if(!recoverable()){if(!stopped)fail();return false;}if(!suspended)return false;suspended=false;dial(true);return true;};
-  const ready=()=>{key?.fill(0);key=null;try{hooks.ready?.({download:canDownload,export:canDownload,browse:canDownload,resume:!!resumeKey,deletion:canDownload&&checked.deletion===1});}catch(_){fail('C06');}};
+  const ready=()=>{
+    key?.fill(0);key=null;dialFailures.length=0;
+    if (recoveringPhoto) {
+      const photo = recoveringPhoto;
+      recoveringPhoto = null;
+      if (Date.now() >= photo.until) {
+        discardPartial(photo);
+        photo.done({status:'failed',message:'原图重试失败。接收数据超时。'});
+        return;
+      }
+      // Retry only the photo read. The caller writes to the album after full verification.
+      try { start(photo.kind,photo.data,photo.done,photo.progress,undefined,photo); }
+      catch (_) { discardPartial(photo); photo.done({status:'failed',message:'无法重试原图下载，请检查连接后重试。'}); }
+      return;
+    }
+    try{hooks.ready?.({download:canDownload,export:canDownload,browse:canDownload,resume:!!resumeKey,deletion:canDownload&&checked.deletion===1,...(liveArchive?{liveArchive:true}:{})});}catch(_){fail('C06');}
+  };
   const finishSession = () => {
     if (!liveProfile || capabilitiesRead) { ready(); return; }
     const connection = epoch;
@@ -224,6 +352,8 @@ function connectGallery(wxApi, config, hooks) {
     const finish = () => { capabilitiesRead = true; ready(); };
     const applyBrowseCapabilities = result => {
       galleryCache = result.status==='ok'&&result.value.galleryCache===true;
+      windowedPhotos = !!resumeKey && result.status==='ok' && result.value.photoWindowBytes===PHOTO_WINDOW_BYTES;
+      liveArchive = result.status==='ok'&&result.value.liveArchive===true;
       if (result.status === 'ok' && result.value.browseRequests === MAX_BROWSE_REQUESTS) {
         browseBudget = MAX_BROWSE_REQUESTS;
       }
@@ -257,9 +387,20 @@ function connectGallery(wxApi, config, hooks) {
     });
   };
   const dial=(resuming,index=0)=>{
-    targetIndex=index;dialResuming=resuming;progress('正在连接电脑…');
-    const connection=++epoch;timer=setTimeout(()=>{if(connection===epoch)transportLost();},5000);
-    wxApi.getRandomValues({ length: 64, fail:()=>{if(connection===epoch)fail('C01');}, success: value => {
+    if (index === 0) dialFailures.length = 0;
+    targetIndex=index;dialResuming=resuming;if(!recoveringPhoto)progress('正在连接电脑…');
+    const connection=++epoch;
+    timer=setTimeout(()=>{
+      if (connection !== epoch) return;
+      if (socket) { transportLost('timeout'); return; }
+      recordDialFailure('entropy', 'timeout');
+      fail('C01');
+    },Math.max(1, Math.min(5000, (recoveringPhoto?.until??Infinity)-Date.now())));
+    wxApi.getRandomValues({ length: 64, fail:error=>{
+      if (connection !== epoch) return;
+      recordDialFailure('entropy', 'api-error', error);
+      fail('C01');
+    }, success: value => {
       let entropy;
       try {
         if (!(value.randomValues instanceof ArrayBuffer) || value.randomValues.byteLength !== 64) throw new Error('RNG'); entropy = new Uint8Array(value.randomValues);
@@ -279,12 +420,24 @@ function connectGallery(wxApi, config, hooks) {
               resumeKey?.fill(0);resumeKey=next;complete({status:'ok'});return;
             }
             if (request.image && request.received < request.image.length) {
-              if (!plain.length || plain.length > request.image.length - request.received) throw new Error('Image chunk limit');
-              request.image.set(plain, request.received); request.received += plain.length;
-              if (request.progress) request.progress(request.received, request.image.length); return;
+              const active = request;
+              if (!plain.length || plain.length > (active.windowEnd ?? active.image.length) - active.received) throw new Error('Image chunk limit');
+              active.image.set(plain, active.received); active.received += plain.length;
+              active.progress?.(active.received, active.image.length);
+              if (request === active && active.received === active.windowEnd) {
+                active.windowEnd = Math.min(active.received + PHOTO_WINDOW_BYTES, active.image.length);
+                try { send({kind:'photoAck',req:active.req,offset:active.received}); }
+                catch (error) { transportLost('write-error',error); }
+              }
+              return;
             }
             const response = decode(plain); if (response.req !== request.req) throw new Error('Wrong request');
-            if (response.kind === 'error') { fields(response, ['kind','req']); complete({ status: 'failed', message: '照片已改变或不可用。' }); return; }
+            if (response.kind === 'error') {
+              const changed = request.startOffset > 0 && response.code === 'photo-changed';
+              fields(response, changed ? ['kind','req','code'] : ['kind','req']);
+              complete({status:'failed',message:changed ? '电脑上的照片已发生变化，请重新选择并保存。' : '电脑未能提供这项资料。'});
+              return;
+            }
             if(['inspiration','inspirationUpload','deletion'].includes(request.kind)){
               const prefix=request.kind==='deletion'?'deletion':'inspiration';
               if(response.kind===prefix+'-data'){
@@ -321,14 +474,23 @@ function connectGallery(wxApi, config, hooks) {
             } else if (!request.image) {
               const reference=request.kind==='reference',live=request.kind==='live',motion=request.kind==='motion',media=live||motion,icon=request.kind==='icon',exported=request.kind==='export',original = request.kind === 'original',full=original||exported||media||reference;
               const mediaFields = ['kind','req','id','size','sha256','mime'];
+              if (request.startOffset !== undefined) mediaFields.push('offset');
               fields(response, icon?[...mediaFields,'key','source']:exported?[...mediaFields,'exifApplied','rotation']:motion&&request.rotation?[...mediaFields,'rotation']:mediaFields);
               if (response.kind !== (reference?'reference':media?request.kind:icon?'icon':exported?'export':original ? 'original' : 'photo') || response.id !== request.id || !(reference?['image/jpeg','image/png','image/webp','image/heic','image/heif'].includes(response.mime):live?response.mime==='application/x-livp':motion?response.mime==='video/mp4':icon?response.mime==='image/png':full ? ['image/jpeg','image/png'].includes(response.mime) : response.mime === 'image/jpeg') || !Number.isInteger(response.size)
                 || response.size < 4 || response.size > (media?MAX_LIVE:icon?262144:full ? MAX_ORIGINAL : MAX_IMAGE) || !/^[a-f0-9]{64}$/.test(response.sha256)) throw new Error('Image header');
               if(icon){if(response.key!==request.key||!['item','category'].includes(response.source))throw new Error('Icon header');request.source=response.source;}
               if (motion && request.rotation && response.rotation !== request.rotation) throw new Error('Motion rotation header');
               if(exported){if(typeof response.exifApplied!=='boolean'||response.rotation!==request.options.rotation||response.exifApplied&&!request.options.exif||response.mime==='image/jpeg'&&response.exifApplied!==request.options.exif)throw new Error('Export header');request.exifApplied=response.exifApplied;request.rotation=response.rotation;}
+              const partial = request.photoRetry?.partial;
+              if (request.startOffset !== undefined) {
+                if (response.offset !== request.startOffset || response.offset > response.size ||
+                    (partial && (response.sha256 !== partial.hash || response.mime !== partial.mime || response.size !== partial.image.length))) throw new Error('Photo continuation');
+                request.windowEnd = Math.min(response.size, response.offset + PHOTO_WINDOW_BYTES);
+              }
               request.mime = response.mime;
-              request.image = new Uint8Array(response.size); request.received = 0; request.hash = response.sha256;
+              request.image = partial ? partial.image : new Uint8Array(response.size);
+              request.received = request.startOffset ?? 0; request.hash = response.sha256;
+              if (partial) request.photoRetry.partial = null;
             } else {
               const icon=request.kind==='icon';fields(response, icon?['kind','req','id','key']:['kind','req','id']); const image = request.image;
               const reference=request.kind==='reference',live=request.kind==='live',motion=request.kind==='motion',exported=request.kind==='export',original = request.kind === 'original',full=original||exported||live||motion||reference;
@@ -339,10 +501,18 @@ function connectGallery(wxApi, config, hooks) {
             }
           } finally { plain.fill(0); }
         }, liveProfile?MAX_LIVE_TOTAL:canDownload ? MAX_DOWNLOAD_TOTAL : MAX_TOTAL);
-        socket.onConnect(() => { if (stopped||connection!==epoch) return; try { if (stage !== 0) throw new Error('Stage'); stage = 1;progress('正在确认连接…');socket.write(frame(peer.sendHandshake()).buffer); } catch (_) { fail(); } });
-        socket.onMessage(event => { if (stopped||connection!==epoch) return; try { if (!(event.message instanceof ArrayBuffer)||(received+=event.message.byteLength)>(liveProfile?MAX_LIVE_TOTAL:canDownload?MAX_DOWNLOAD_TOTAL:MAX_TOTAL)) throw new Error('Buffer'); decoder.feed(new Uint8Array(event.message)); } catch (_) { fail(); } });
-        const lost=()=>{if(connection===epoch)transportLost();};socket.onError(lost);socket.onClose(lost);socket.connect({ address: (checked.hosts||[checked.host])[index], port: checked.port });
-      } catch (_) { if (entropy) entropy.fill(0); if(connection===epoch)fail(socket?undefined:'C01'); }
+        socket.onConnect(() => { if (stopped||connection!==epoch) return; try { if (stage !== 0) throw new Error('Stage'); stage = 1;if(!recoveringPhoto)progress('正在确认连接…');socket.write(frame(peer.sendHandshake()).buffer); } catch (_) { recordDialFailure('handshake', 'write-error'); fail(); } });
+        socket.onMessage(event => { if (stopped||connection!==epoch) return; try { if (!(event.message instanceof ArrayBuffer)||(received+=event.message.byteLength)>(liveProfile?MAX_LIVE_TOTAL:canDownload?MAX_DOWNLOAD_TOTAL:MAX_TOTAL)) throw new Error('Buffer'); decoder.feed(new Uint8Array(event.message)); } catch (_) { if (stage < 2) recordDialFailure(stage === 0 ? 'tcp' : 'handshake', 'data-error'); fail(undefined,'接收到的数据校验失败。'); } });
+        socket.onError(error => { if (connection === epoch) transportLost('socket-error', error); });
+        socket.onClose(() => { if (connection === epoch) transportLost('socket-closed'); });
+        try { socket.connect({ address: (checked.hosts||[checked.host])[index], port: checked.port }); }
+        catch (error) { if (connection === epoch) transportLost('connect-threw', error); }
+      } catch (error) {
+        if (entropy) entropy.fill(0);
+        if (connection !== epoch) return;
+        recordDialFailure('setup', 'exception', error);
+        fail('C01');
+      }
     } });
   };
   try {
@@ -352,4 +522,4 @@ function connectGallery(wxApi, config, hooks) {
   } catch (_) { fail('C01'); }
   return channel;
 }
-module.exports = { parseGalleryQr, galleryPrologue, connectGallery, createGalleryDecoder, encode, decode, fields, hashHex, validateBrowseQuery,validateExportOptions, MAX_IMAGE, MAX_TOTAL, MAX_ORIGINAL, MAX_DOWNLOAD_TOTAL,MAX_LIVE,MAX_LIVE_TOTAL,MAX_REQUESTS,MAX_BROWSE_REQUESTS,LEGACY_GALLERY_ITEMS,MAX_GALLERY_ITEMS,MAX_EXTENDED_BROWSE_REQUESTS,CONNECTED_SESSION_MS,isBrowseRequest };
+module.exports = { parseGalleryQr, galleryPrologue, connectGallery, createGalleryDecoder, encode, decode, fields, hashHex, validateBrowseQuery,validateExportOptions, MAX_IMAGE, MAX_TOTAL, MAX_ORIGINAL, MAX_DOWNLOAD_TOTAL,MAX_LIVE,MAX_LIVE_TOTAL,MAX_REQUESTS,MAX_BROWSE_REQUESTS,LEGACY_GALLERY_ITEMS,MAX_GALLERY_ITEMS,MAX_EXTENDED_BROWSE_REQUESTS,CONNECTED_SESSION_MS,PHOTO_WINDOW_BYTES,isBrowseRequest };

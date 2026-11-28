@@ -148,6 +148,94 @@ test('hard-linked originals stay untouched and explain the safety restriction in
  }finally{await f.close()}
 })
 
+test('hard-linked photos include each verified in-scope name in the confirmation and one batch',async()=>{
+ const f=await fixture(),alias=path.join(f.hq,'linked-photo.jpeg'),other=path.join(f.hq,'unrelated.jpeg')
+ await link(f.source,alias);await writeFile(other,'unrelated')
+ const moved:string[]=[]
+ const queue=new DeletionQueue(f.db,()=>f.scanner.getScanRoots(),async()=>{},undefined,()=>100000,undefined,{
+  exportsFor:()=>[],hardLinksFor:async()=>[f.source,alias],recycleMany:async files=>{
+   for(const file of files){moved.push(file.path);await rename(file.path,file.path+'.recycled')}
+   return files.map(file=>({path:file.path,recycled:true}))
+  }
+ })
+ try{
+  const intent={...f.intent,batchVerification:true}
+  await sync(queue,'phone',[intent]);const item=queue.list()[0]!
+  assert.equal(item.state,'pending');assert.equal(item.count,2);assert.deepEqual(new Set(item.files.map(file=>file.name)),new Set(['photo.jpeg','linked-photo.jpeg']))
+  assert.deepEqual(new Set(item.files.map(file=>file.location)),new Set([f.source,alias]));assert.ok(!JSON.stringify(queue.list('phone')).includes(f.root))
+  assert.ok(await queue.preview(intent.id),'hard-linked photos remain previewable before confirmation')
+  assert.equal(moved.length,0);await queue.approveMany([intent.id]);const approval=(await queue.sync('phone',[intent]))[0]!.approval!
+  await sync(queue,'phone',[{...intent,approval}]);assert.equal(queue.list()[0]?.state,'recycled')
+  assert.deepEqual(new Set(moved),new Set([f.source,alias]));assert.equal(await readFile(other,'utf8'),'unrelated')
+  assert.deepEqual(await readFile(f.source+'.recycled'),await readFile(alias+'.recycled'))
+ }finally{await queue.stop();await f.close()}
+})
+
+test('older phone confirmation also recycles each approved hard-link name',async()=>{
+ const f=await fixture(),alias=path.join(f.hq,'legacy-alias.jpeg');await link(f.source,alias)
+ const moved:string[]=[]
+ const queue=new DeletionQueue(f.db,()=>f.scanner.getScanRoots(),async()=>{},async file=>{moved.push(file.path);await rename(file.path,file.path+'.recycled')},()=>100000,undefined,{
+  exportsFor:()=>[],hardLinksFor:async()=>[f.source,alias]
+ })
+ try{
+  await sync(queue,'phone',[f.intent]);assert.equal(queue.list()[0]?.state,'pending')
+  await queue.decide(f.intent.id,true);const approval=(await queue.sync('phone',[f.intent]))[0]!.approval!
+  await sync(queue,'phone',[{...f.intent,approval}]);assert.equal(queue.list()[0]?.state,'recycled')
+  assert.deepEqual(new Set(moved),new Set([f.source,alias]))
+ }finally{await queue.stop();await f.close()}
+})
+
+test('hard-link names outside the scan scope are disclosed and preserved',async()=>{
+ const f=await fixture(),outside=path.join(f.root,'outside.jpeg');await link(f.source,outside)
+ const queue=new DeletionQueue(f.db,()=>f.scanner.getScanRoots(),async()=>{},undefined,()=>100000,undefined,{
+  exportsFor:()=>[],hardLinksFor:async()=>[f.source,outside],recycleMany:async files=>{
+   for(const file of files)await rename(file.path,file.path+'.recycled')
+   return files.map(file=>({path:file.path,recycled:true}))
+  }
+ })
+ try{
+  const intent={...f.intent,batchVerification:true};await sync(queue,'phone',[intent]);const item=queue.list()[0]!
+  assert.equal(item.state,'pending');assert.equal(item.count,1);assert.equal(item.hardLinksOutside,1)
+  await queue.approveMany([intent.id]);const approval=(await queue.sync('phone',[intent]))[0]!.approval!
+  await sync(queue,'phone',[{...intent,approval}]);assert.equal(queue.list()[0]?.state,'recycled')
+  assert.deepEqual(await readFile(f.source+'.recycled'),await readFile(outside));assert.equal(f.moved.length,0)
+ }finally{await queue.stop();await f.close()}
+})
+
+test('a hard link added after confirmation stops that photo before recycling',async()=>{
+ const f=await fixture(),alias=path.join(f.hq,'alias.jpeg'),newAlias=path.join(f.hq,'new-alias.jpeg');await link(f.source,alias)
+ let names=[f.source,alias],calls=0
+ const queue=new DeletionQueue(f.db,()=>f.scanner.getScanRoots(),async()=>{},undefined,()=>100000,undefined,{
+  exportsFor:()=>[],hardLinksFor:async()=>names,recycleMany:async()=>{calls++;throw Error('must not recycle')}
+ })
+ try{
+  const intent={...f.intent,batchVerification:true};await sync(queue,'phone',[intent]);await queue.approveMany([intent.id])
+  const approval=(await queue.sync('phone',[intent]))[0]!.approval!
+  await link(f.source,newAlias);names=[...names,newAlias]
+  await sync(queue,'phone',[{...intent,approval}]);assert.equal(queue.list()[0]?.state,'changed')
+  assert.match(queue.list()[0]!.message,/硬链接位置已变化/);assert.equal(calls,0)
+  assert.deepEqual(await readFile(f.source),await readFile(newAlias))
+ }finally{await queue.stop();await f.close()}
+})
+
+test('partial hard-link recycle reports the exact result and never retries automatically',async()=>{
+ const f=await fixture(),alias=path.join(f.hq,'partial-alias.jpeg');await link(f.source,alias)
+ let calls=0
+ const queue=new DeletionQueue(f.db,()=>f.scanner.getScanRoots(),async()=>{},undefined,()=>100000,undefined,{
+  exportsFor:()=>[],hardLinksFor:async()=>[f.source,alias],recycleMany:async files=>{
+   calls++;await rename(f.source,f.source+'.recycled')
+   return files.map(file=>({path:file.path,recycled:file.path===f.source,reason:file.path===f.source?'recycled':'unavailable'}))
+  }
+ })
+ try{
+  const intent={...f.intent,batchVerification:true};await sync(queue,'phone',[intent]);await queue.approveMany([intent.id])
+  const approval=(await queue.sync('phone',[intent]))[0]!.approval!
+  await sync(queue,'phone',[{...intent,approval}]);assert.equal(queue.list()[0]?.state,'failed')
+  assert.match(queue.list()[0]!.message,/已回收 1\/2/);assert.deepEqual(await readFile(f.source+'.recycled'),await readFile(alias))
+  await sync(queue,'phone',[{...intent,approval}]);assert.equal(calls,1)
+ }finally{await queue.stop();await f.close()}
+})
+
 test('a missing source gets an actionable diagnostic without exposing its absolute path',async()=>{
  const f=await fixture();try{
   await rename(f.source,f.source+'.held')

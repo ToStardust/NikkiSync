@@ -4,7 +4,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import https from 'node:https'
 import type { Duplex } from 'node:stream'
 import { X509Certificate,createHash } from 'node:crypto'
-import {exportJpeg} from '../wechat/GalleryRuntime.mjs'
+import { exportJpeg, MAX_MOTION, rotateMotionVideoForApp } from '../wechat/GalleryRuntime.mjs'
 import {
   AssetRepository,
   MetadataDictionaryRepository,
@@ -40,6 +40,7 @@ import type {DeletionQueue,DeleteIntent} from '../organizer/DeletionQueue.js'
 import {AccountSyncSettings} from './AccountSyncSettings.js'
 import {InspirationRepository} from '../inspiration/InspirationRepository.js'
 import {inspirationRoute} from '../inspiration/InspirationRoutes.js'
+import type { SharedLanListener } from './SharedLanListener.js'
 
 export interface LocalSyncServerConfig {
   accountSourceDirectories?:()=>readonly import('../scanner/types.js').ExtraScanRoot[]
@@ -55,6 +56,8 @@ export interface LocalSyncServerConfig {
   localClothingIcons?: LocalClothingIconPack
   remoteBridge?: RemoteBridgeService
   connectionHosts?: () => string[]
+  motionRotationFfmpeg?: string
+  sharedLan?: SharedLanListener
 }
 
 export interface LocalSyncServerAddress {
@@ -77,6 +80,35 @@ function json(res: ServerResponse, status: number, body: unknown): void {
 
 function errorBody(code: ApiErrorBody['error']['code'], message: string): ApiErrorBody {
   return { error: { code, message } }
+}
+
+async function readVerifiedExportSource(row: Record<string, unknown>, maxBytes: number): Promise<Buffer> {
+  const size = Number(row.size_bytes), hash = String(row.sha256)
+  if (!Number.isSafeInteger(size) || size < 4 || size > maxBytes || !/^[a-f0-9]{64}$/.test(hash)) {
+    throw new Error('Resource bounds')
+  }
+  const file = await open(String(row.source_path), 'r')
+  let bytes: Buffer | undefined
+  try {
+    const before = await file.stat()
+    if (!before.isFile() || before.size !== size) throw new Error('Source changed')
+    bytes = Buffer.alloc(size)
+    let offset = 0
+    while (offset < size) {
+      const part = await file.read(bytes, offset, size - offset, offset)
+      if (!part.bytesRead) throw new Error('Source truncated')
+      offset += part.bytesRead
+    }
+    const after = await file.stat()
+    if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ino !== before.ino
+      || createHash('sha256').update(bytes).digest('hex') !== hash) throw new Error('Source changed')
+    return bytes
+  } catch (error) {
+    bytes?.fill(0)
+    throw error
+  } finally {
+    await file.close()
+  }
 }
 
 function clothingThumbnailHeaders(mime: string, size: number, sha256: string, fallback = false) {
@@ -148,6 +180,12 @@ function parseRange(value: string | undefined, size: number): { start: number; e
   return { start, end: Math.min(end, size - 1) }
 }
 
+function requestRange(req: IncomingMessage, size: number, etag: string) {
+  const range = req.headers.range
+  const ifRange = req.headers['if-range']
+  return ifRange && ifRange !== etag ? undefined : parseRange(Array.isArray(range) ? range[0] : range, size)
+}
+
 function objectOf(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
@@ -157,6 +195,7 @@ export class LocalSyncServer {
   readonly accounts:AccountSyncSettings
   private readonly deletions:DeletionQueue|undefined
   private exportBusy = false
+  private motionExportBusy = false
   private readonly reads: SyncReadRepository
   private readonly assets: AssetRepository
   private readonly dictionary: MetadataDictionaryRepository
@@ -172,11 +211,13 @@ export class LocalSyncServer {
   private readonly suitSearchResponseCache = new Map<string, SuitSearchResponse>()
   private readonly clothingSearchResponseCache = new Map<string, ClothingSearchResponse>()
   private readonly remoteRoutes: RemoteRoutes | undefined
-  private readonly config: Required<Pick<LocalSyncServerConfig, 'name' | 'host' | 'port' | 'journalPollMs' | 'mdns' | 'maxJsonBodyBytes'>> & Pick<LocalSyncServerConfig, 'tls' | 'metadataThumbnailCache' | 'localClothingIcons' | 'remoteBridge' | 'connectionHosts'>
+  private readonly sharedLan: SharedLanListener | undefined
+  private readonly config: Required<Pick<LocalSyncServerConfig, 'name' | 'host' | 'port' | 'journalPollMs' | 'mdns' | 'maxJsonBodyBytes'>> & Pick<LocalSyncServerConfig, 'tls' | 'metadataThumbnailCache' | 'localClothingIcons' | 'remoteBridge' | 'connectionHosts' | 'motionRotationFfmpeg'>
 
   constructor(database: DatabaseManager, config: LocalSyncServerConfig = {}) {
     this.inspirations=new InspirationRepository(database)
     this.deletions=config.deletions
+    this.sharedLan = config.sharedLan
     this.accounts=new AccountSyncSettings(database,config.accountSourceDirectories)
     this.reads = new SyncReadRepository(database,()=>this.accounts.selection(),()=>this.accounts.sourceGroups())
     this.assets = new AssetRepository(database)
@@ -192,6 +233,7 @@ export class LocalSyncServer {
       mdns: config.mdns ?? true,
       maxJsonBodyBytes: config.maxJsonBodyBytes ?? 1024 * 1024,
       ...(config.connectionHosts ? { connectionHosts: config.connectionHosts } : {}),
+      ...(config.motionRotationFfmpeg ? { motionRotationFfmpeg: config.motionRotationFfmpeg } : {}),
       ...(config.tls ? { tls: config.tls } : {}),
       ...(config.metadataThumbnailCache ? { metadataThumbnailCache: config.metadataThumbnailCache } : {}),
       ...(config.localClothingIcons ? { localClothingIcons: config.localClothingIcons } : {}),
@@ -204,20 +246,30 @@ export class LocalSyncServer {
   async start(): Promise<LocalSyncServerAddress> {
     if (this.server) return this.address!
     if (this.remoteRoutes && !this.config.tls) throw new Error('TLS is required for Remote Bridge routes')
-    this.server = this.config.tls
+    if (this.sharedLan && !this.config.tls) throw new Error('TLS is required for a shared LAN listener')
+    const server = this.config.tls
       ? https.createServer(this.config.tls, (req, res) => { void this.handle(req, res) })
       : http.createServer((req, res) => { void this.handle(req, res) })
-    this.server.on('upgrade', (req, socket) => this.handleUpgrade(req, socket))
-    await new Promise<void>((resolve, reject) => {
-      this.server!.once('error', reject)
-      this.server!.listen(this.config.port, this.config.host, () => resolve())
-    })
-    const value = this.server.address()
-    if (!value || typeof value === 'string') throw new Error('Local sync server did not expose a TCP address')
-    this.address = { host: this.config.host, port: value.port, secure: Boolean(this.config.tls) }
-    this.lastBroadcastRevision = this.reads.currentRevision()
-    if (this.config.mdns) this.mdns.start({ serverId: this.serverId, name: this.config.name, port: value.port })
-    return this.address
+    this.server = server
+    server.on('upgrade', (req, socket) => this.handleUpgrade(req, socket))
+    try {
+      const sharedPort = await this.sharedLan?.start(this.config.host, this.config.port)
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(this.sharedLan ? 0 : this.config.port, this.sharedLan ? '127.0.0.1' : this.config.host, () => resolve())
+      })
+      const value = server.address()
+      if (!value || typeof value === 'string') throw new Error('Local sync server did not expose a TCP address')
+      this.sharedLan?.attachApp(value.port)
+      const port = sharedPort ?? value.port
+      this.address = { host: this.config.host, port, secure: Boolean(this.config.tls) }
+      this.lastBroadcastRevision = this.reads.currentRevision()
+      if (this.config.mdns) this.mdns.start({ serverId: this.serverId, name: this.config.name, port })
+      return this.address
+    } catch (error) {
+      await this.stop()
+      throw error
+    }
   }
 
   async stop(): Promise<void> {
@@ -227,7 +279,8 @@ export class LocalSyncServer {
     this.config.remoteBridge?.closeAllSessions()
     const server = this.server
     this.server = undefined; this.address = undefined
-    if (server) await new Promise<void>((resolve) => server.close(() => resolve()))
+    await this.sharedLan?.stop()
+    if (server?.listening) await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 
   createPairingPayload(host: string, ttlMs?: number) {
@@ -303,6 +356,11 @@ export class LocalSyncServer {
       const resourceMatch = /^\/v1\/assets\/([^/]+)\/resources\/([^/]+)$/.exec(url.pathname)
       const exportMatch = /^\/v1\/assets\/([^/]+)\/resources\/([^/]+)\/export$/.exec(url.pathname)
       if((req.method==='GET'||req.method==='HEAD')&&exportMatch)return void await this.exportStill(req,res,url,decodeURIComponent(exportMatch[1]!),decodeURIComponent(exportMatch[2]!))
+      const motionExportMatch = /^\/v1\/assets\/([^/]+)\/resources\/([^/]+)\/rotate-video$/.exec(url.pathname)
+      if (req.method === 'GET' && motionExportMatch) {
+        return void await this.exportRotatedVideo(req, res, url,
+          decodeURIComponent(motionExportMatch[1]!), decodeURIComponent(motionExportMatch[2]!))
+      }
       if ((req.method === 'GET' || req.method === 'HEAD') && resourceMatch) {
         return void await this.streamResource(req, res, decodeURIComponent(resourceMatch[1]!), decodeURIComponent(resourceMatch[2]!))
       }
@@ -589,20 +647,22 @@ export class LocalSyncServer {
     let info
     try { info = await stat(sourcePath) }
     catch { return json(res, 404, errorBody('resource_not_ready', 'Source file is unavailable')) }
+    if (res.destroyed) return
     const size = info.size
     // Playback requests only ranges, so it cannot hash the complete file on
     // every seek. Refuse a video whose indexed size or modification time changed.
     if(String(row.mime_type)==='video/mp4'&&(size!==Number(row.size_bytes)||
       (row.modified_at&&Math.trunc(info.mtimeMs)!==Date.parse(String(row.modified_at)))))
       return json(res,409,errorBody('resource_not_ready','Video changed; rescan before playback'))
-    const range = parseRange(Array.isArray(req.headers.range) ? req.headers.range[0] : req.headers.range, size)
+    const etag = `"sha256:${String(row.sha256)}"`
+    const range = requestRange(req, size, etag)
     if (range === null) {
       res.writeHead(416, { 'Content-Range': `bytes */${size}`, 'Accept-Ranges': 'bytes' }); res.end(); return
     }
     const headers: Record<string, string | number> = {
       'Content-Type': String(row.mime_type),
       'Accept-Ranges': 'bytes',
-      'ETag': `"sha256:${String(row.sha256)}"`,
+      'ETag': etag,
       'X-NikkiSync-SHA256': String(row.sha256),
       'Cache-Control': 'private, max-age=31536000, immutable',
       'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(String(row.file_name))}`
@@ -610,43 +670,121 @@ export class LocalSyncServer {
     if (range) {
       headers['Content-Range'] = `bytes ${range.start}-${range.end}/${size}`
       headers['Content-Length'] = range.end - range.start + 1
-      res.writeHead(206, headers)
-      if (req.method === 'HEAD') return void res.end()
-      createReadStream(sourcePath, { start: range.start, end: range.end }).pipe(res)
-      return
+    } else {
+      headers['Content-Length'] = size
     }
-    headers['Content-Length'] = size
-    res.writeHead(200, headers)
+    res.writeHead(range ? 206 : 200, headers)
     if (req.method === 'HEAD') return void res.end()
-    createReadStream(sourcePath).pipe(res)
+    const stream = createReadStream(sourcePath, range ?? undefined)
+    res.once('close', () => stream.destroy())
+    stream.once('error', () => res.destroy())
+    stream.pipe(res)
   }
 
   private async exportStill(req:IncomingMessage,res:ServerResponse,url:URL,assetId:string,resourceId:string):Promise<void>{
     const exif=url.searchParams.get('exif'),rotation=Number(url.searchParams.get('rotation'))
     const cameraName=url.searchParams.get('cameraName')??undefined
-    if(Array.from(url.searchParams.keys()).some(x=>!['exif','rotation','cameraName'].includes(x))||url.searchParams.getAll('exif').length!==1||url.searchParams.getAll('rotation').length!==1||url.searchParams.getAll('cameraName').length>1||cameraName!==undefined&&(exif!=='true'||!cameraName.trim()||cameraName!==cameraName.trim()||Buffer.byteLength(cameraName,'utf8')>256||/[\u0000-\u001f\u007f-\u009f]/u.test(cameraName))||!['true','false'].includes(exif??'')||!['0','90','180','270'].includes(url.searchParams.get('rotation')??'')||req.headers.range)return json(res,400,errorBody('bad_request','Invalid JPEG export options'))
+    if(Array.from(url.searchParams.keys()).some(x=>!['exif','rotation','cameraName'].includes(x))||url.searchParams.getAll('exif').length!==1||url.searchParams.getAll('rotation').length!==1||url.searchParams.getAll('cameraName').length>1||cameraName!==undefined&&(exif!=='true'||!cameraName.trim()||cameraName!==cameraName.trim()||Buffer.byteLength(cameraName,'utf8')>256||/[\u0000-\u001f\u007f-\u009f]/u.test(cameraName))||!['true','false'].includes(exif??'')||!['0','90','180','270'].includes(url.searchParams.get('rotation')??''))return json(res,400,errorBody('bad_request','Invalid JPEG export options'))
     const row=this.reads.getResource(assetId,resourceId),asset=this.reads.getAsset(assetId)
     if(!row||!asset||asset.asset_type!=='photo'||asset.asset_state!=='ready'||row.stable_state!=='stable'||!['source_primary','source_high_quality'].includes(String(row.role))||row.mime_type!=='image/jpeg')return json(res,404,errorBody('resource_not_ready','Ordinary JPEG resource unavailable'))
     if(this.exportBusy)return json(res,429,errorBody('resource_not_ready','Please retry after the current export'))
     this.exportBusy=true;let bytes:Buffer|undefined,output:Buffer|undefined
     try{
       const maxExportSize=128*1024*1024
-      const size=Number(row.size_bytes),hash=String(row.sha256);if(!Number.isSafeInteger(size)||size<4||size>maxExportSize||!/^[a-f0-9]{64}$/i.test(hash))throw new Error('Resource bounds')
-      const file=await open(String(row.source_path),'r')
-      try{
-        const before=await file.stat();if(!before.isFile()||before.size!==size)throw new Error('Source changed')
-        bytes=Buffer.alloc(size);let offset=0;while(offset<size){const part=await file.read(bytes,offset,size-offset,offset);if(!part.bytesRead)throw new Error('Truncated');offset+=part.bytesRead}
-        const after=await file.stat();if(after.size!==before.size||after.mtimeMs!==before.mtimeMs||after.ino!==before.ino||createHash('sha256').update(bytes).digest('hex')!==hash)throw new Error('Source changed')
-      }finally{await file.close()}
+      bytes=await readVerifiedExportSource(row,maxExportSize)
       let metadata:any;try{metadata=JSON.parse(String(asset.metadata_json??'{}'))}catch{}
       metadata={...(metadata&&typeof metadata==='object'?metadata:{}),
         capture:{...(metadata?.capture??{}),capturedAt:metadata?.capture?.capturedAt??asset.captured_at}};
       output=exportJpeg(bytes,metadata,{exif:exif==='true',rotation,cameraName},maxExportSize);const exportedHash=createHash('sha256').update(output).digest('hex')
-      res.writeHead(200,{'Content-Type':'image/jpeg','Content-Length':output.length,'X-NikkiSync-SHA256':exportedHash,'X-NikkiSync-Exif':exif==='true'?'1':'0','X-NikkiSync-Rotation':String(rotation),'X-NikkiSync-Export':'jpeg-exif-v1','Cache-Control':'private, no-store'})
+      if (res.destroyed) return
+      const etag = `"sha256:${exportedHash}"`
+      const range = requestRange(req, output.length, etag)
+      if (range === null) {
+        res.writeHead(416, { 'Content-Range': `bytes */${output.length}`, 'Accept-Ranges': 'bytes',
+          'Cache-Control': 'private, no-store', ETag: etag })
+        res.end()
+        return
+      }
+      const body = range ? output.subarray(range.start, range.end + 1) : output
+      res.writeHead(range ? 206 : 200, {
+        'Content-Type': 'image/jpeg', 'Content-Length': body.length, 'Accept-Ranges': 'bytes', ETag: etag,
+        'X-NikkiSync-SHA256': exportedHash, 'X-NikkiSync-Exif': exif === 'true' ? '1' : '0',
+        'X-NikkiSync-Rotation': String(rotation), 'X-NikkiSync-Export': 'jpeg-exif-v1', 'Cache-Control': 'private, no-store',
+        ...(range ? { 'Content-Range': `bytes ${range.start}-${range.end}/${output.length}` } : {})
+      })
       if(req.method==='HEAD'){res.end();return}
-      await new Promise<void>(resolve=>{res.once('close',resolve);res.end(output,resolve)})
-    }catch{if(!res.headersSent)json(res,409,errorBody('resource_not_ready','Source changed or JPEG metadata cannot be safely exported'));else res.destroy()}
+      await new Promise<void>(resolve=>{res.once('close',resolve);res.end(body,resolve)})
+    }catch{if(!res.destroyed&&!res.headersSent)json(res,409,errorBody('resource_not_ready','Source changed or JPEG metadata cannot be safely exported'));else if(!res.destroyed)res.destroy()}
     finally{bytes?.fill(0);output?.fill(0);this.exportBusy=false}
+  }
+
+  private async exportRotatedVideo(req: IncomingMessage, res: ServerResponse, url: URL,
+    assetId: string, resourceId: string): Promise<void> {
+    const ffmpeg = this.config.motionRotationFfmpeg
+    if (!this.config.tls || !ffmpeg) return json(res, 404, errorBody('not_found', 'Video rotation is unavailable'))
+
+    const query = url.searchParams
+    const rotation = query.get('rotation') ?? ''
+    const hash = query.get('sha256') ?? ''
+    const coverId = query.get('coverId')
+    const coverHash = query.get('coverSha256')
+    const wantsCover = coverId !== null || coverHash !== null
+    if (req.headers.range || !['90','180','270'].includes(rotation) || !/^[a-f0-9]{64}$/.test(hash)
+      || query.size !== (wantsCover ? 4 : 2)
+      || (wantsCover && (!coverId || !coverHash || !/^[a-f0-9]{64}$/.test(coverHash)))) {
+      return json(res, 400, errorBody('bad_request', 'Invalid video rotation options'))
+    }
+
+    const asset = this.reads.getAsset(assetId)
+    const row = this.reads.getResource(assetId, resourceId)
+    if (!asset || !row || !['motion_photo','video'].includes(String(asset.asset_type)) || asset.asset_state !== 'ready'
+      || row.stable_state !== 'stable' || row.role !== 'source_motion' || row.mime_type !== 'video/mp4') {
+      return json(res, 404, errorBody('resource_not_ready', 'Video resource unavailable'))
+    }
+    const coverRow = coverId === null ? undefined : this.reads.getResource(assetId, coverId)
+    if (wantsCover && (!coverRow || asset.asset_type !== 'motion_photo' || coverRow.stable_state !== 'stable'
+      || !['source_high_quality','source_primary'].includes(String(coverRow.role)) || coverRow.mime_type !== 'image/jpeg')) {
+      return json(res, 404, errorBody('resource_not_ready', 'Live cover unavailable'))
+    }
+    if (row.sha256 !== hash || (coverRow && coverRow.sha256 !== coverHash)) {
+      return json(res, 409, errorBody('resource_not_ready', 'Source version changed'))
+    }
+    if (this.motionExportBusy) return json(res, 429, errorBody('resource_not_ready', 'A video export is already running'))
+
+    this.motionExportBusy = true
+    let source: Buffer | undefined, cover: Buffer | undefined, output: Buffer | undefined
+    try {
+      try {
+        source = await readVerifiedExportSource(row, MAX_MOTION)
+        if (coverRow) cover = await readVerifiedExportSource(coverRow, MAX_MOTION)
+      } catch {
+        if (!res.destroyed) json(res, 409, errorBody('resource_not_ready', 'Source changed or exceeds the rotation limit'))
+        return
+      }
+      if (res.destroyed) return
+      const result = await rotateMotionVideoForApp(source, Number(rotation), ffmpeg, cover)
+      output = result.video
+      if (res.destroyed) return
+      const current = this.reads.getResource(assetId, resourceId)
+      if (current?.sha256 !== hash || current.stable_state !== 'stable'
+        || this.reads.getAsset(assetId)?.asset_state !== 'ready'
+        || (coverId && this.reads.getResource(assetId, coverId)?.sha256 !== coverHash)) {
+        return json(res, 409, errorBody('resource_not_ready', 'Source or sharing selection changed'))
+      }
+      res.writeHead(200, {
+        'Content-Type': 'video/mp4', 'Content-Length': output.length, 'Cache-Control': 'private, no-store',
+        'X-NikkiSync-SHA256': createHash('sha256').update(output).digest('hex'),
+        'X-NikkiSync-Source-SHA256': hash, 'X-NikkiSync-Rotation': rotation, 'X-NikkiSync-Export': 'video-rotate-v1',
+        ...(result.coverFrameIndex !== undefined ? { 'X-NikkiSync-Cover-Frame': result.coverFrameIndex } : {})
+      })
+      await new Promise<void>(resolve => { res.once('close', resolve); res.end(output, resolve) })
+    } catch {
+      if (!res.destroyed && !res.headersSent) json(res, 422, errorBody('resource_not_ready', 'Desktop video rotation failed'))
+      else if (!res.destroyed) res.destroy()
+    } finally {
+      source?.fill(0); cover?.fill(0); output?.fill(0)
+      this.motionExportBusy = false
+    }
   }
 
   private handleUpgrade(req: IncomingMessage, socket: Duplex): void {

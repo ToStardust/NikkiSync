@@ -141,6 +141,18 @@ public final class NikkiSyncClient {
                 + "/export?exif=" + exif + "&rotation=" + rotation+(cameraName==null?"":"&cameraName="+encode(cameraName)));
     }
 
+    public HttpsURLConnection rotateVideoOnDesktop(String assetId, String resourceId, int rotation, String sha256,
+                                                    String coverId, String coverSha256) throws Exception {
+        if (rotation != 90 && rotation != 180 && rotation != 270) throw new IllegalArgumentException("Invalid rotation");
+        String path = "/v1/assets/" + encode(assetId) + "/resources/" + encode(resourceId)
+            + "/rotate-video?rotation=" + rotation + "&sha256=" + encode(sha256);
+        if (coverId != null) path += "&coverId=" + encode(coverId) + "&coverSha256=" + encode(coverSha256);
+        HttpsURLConnection connection = http.resource(path);
+        connection.setInstanceFollowRedirects(false);
+        connection.setReadTimeout(250_000);
+        return connection;
+    }
+
     public HttpsURLConnection clothingThumbnail(String assetId, String clothingId) throws Exception {
         return http.resource("/v1/assets/" + encode(assetId) + "/clothing/" + encode(clothingId) + "/thumbnail");
     }
