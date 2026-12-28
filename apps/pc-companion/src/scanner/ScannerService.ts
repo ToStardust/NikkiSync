@@ -8,10 +8,14 @@ import { ScanCoordinator } from './ScanCoordinator.js'
 import { ScanReconciler } from './ScanReconciler.js'
 import { ScanProgressTracker } from './ScanProgressTracker.js'
 import {idFor} from './ExtraScanDirectories.js'
-import {isNativePhotoSource} from './NativePhotoLayout.js'
+import {gamePlayUid,isNativePhotoSource} from './NativePhotoLayout.js'
 import type { DiscoveredResource, ExtraScanRoot, ScannerConfig, ScannerMetrics, ScannerStatus, ScanResult } from './types.js'
 
 const inScreenShot = (file: string): boolean => /[/\\]ScreenShot[/\\]/i.test(file)
+const captureName = (file: string): string | undefined => {
+  // The complete game-generated name includes a subsecond capture identifier.
+  return /^(\d{4}_\d{2}_\d{2}_\d{2}_\d{2}_\d{2}_\d+)\.jpe?g$/i.exec(path.basename(file))?.[1]
+}
 
 export class ScannerService {
   private status: ScannerStatus = 'stopped'; private installation?: Awaited<ReturnType<ScannerDiscovery['discover']>>
@@ -24,7 +28,7 @@ export class ScannerService {
   private refreshing:Promise<void>|undefined
   private stopping=false
   private extraDirectories:ExtraScanRoot[]=[]
-  private nativeImages=new Map<string,{imageHash:string;sha256:string}>()
+  private nativeImages=new Map<string,{imageHash:string;sha256:string;hasParameters:boolean}>()
   private exportImages=new Map<string,{path:string;size:number;sha256:string;imageHash:string}>()
   private exportsByImage=new Map<string,Array<{path:string;size:number;sha256:string}>>()
   exactExportCopies(source:string){const image=this.nativeImages.get(source);return image?(this.exportsByImage.get(image.imageHash)??[]).map(file=>({...file})):[]}
@@ -44,6 +48,24 @@ export class ScannerService {
       if (native?.sha256===row.sha256 && this.exportsByImage.has(native.imageHash)) hashes.add(native.imageHash)
     }
     return hashes
+  }
+  private indexedNativeCaptureNames(): Set<string> {
+    const photoRoots = this.installation?.photoRoots ?? []
+    const candidates = new Map<string, boolean>()
+    for (const row of new AssetRepository(this.database).readyOriginalSources()) {
+      const source = row.source_path
+      if (!photoRoots.some(root => within(source, root)) || !gamePlayUid(source)
+          || !/^NikkiPhotos_HighQuality$/i.test(path.basename(path.dirname(source)))) continue
+      const name = captureName(source)
+      const native = this.nativeImages.get(source)
+      // Reconciliation removes missing rows after selecting exports. The scan's
+      // live resource map already excludes originals that disappeared this pass.
+      if (!name || native?.sha256 !== row.sha256) continue
+      // Ambiguous names across accounts remain visible. Only a unique indexed
+      // original with a valid native parameter envelope can hide its export.
+      candidates.set(name, !candidates.has(name) && native.hasParameters)
+    }
+    return new Set([...candidates].filter(([, preferred]) => preferred).map(([name]) => name))
   }
   private watcherHolds=0
   private deferredWatchPaths=new Set<string>()
@@ -194,7 +216,10 @@ export class ScannerService {
     // An unplugged drive or unreadable folder is not evidence that its originals were deleted.
     const completedRoots=roots.filter((_root,index)=>all[index]?.errors.length===0)
     for(const file of this.nativeImages.keys())if(completedRoots.some(root=>within(file,root)))this.nativeImages.delete(file)
-    for(const resource of discovered)if(resource.imageSha256&&resource.sha256&&isNativePhotoSource(resource.absolutePath))this.nativeImages.set(resource.absolutePath,{imageHash:resource.imageSha256,sha256:resource.sha256})
+    for(const resource of discovered)if(resource.imageSha256&&resource.sha256&&isNativePhotoSource(resource.absolutePath))this.nativeImages.set(resource.absolutePath,{
+      imageHash:resource.imageSha256,sha256:resource.sha256,
+      hasParameters:!!(resource.nativeParamToken&&resource.nativeParamPayload&&resource.nativeParamNuan5Md5)
+    })
     for(const file of this.exportImages.keys())if(completedRoots.some(root=>within(file,root)))this.exportImages.delete(file)
     for(const resource of discovered)if(resource.imageSha256&&resource.sha256&&inScreenShot(resource.absolutePath))this.exportImages.set(resource.absolutePath,{path:resource.absolutePath,size:resource.sizeBytes,sha256:resource.sha256,imageHash:resource.imageSha256})
     this.exportsByImage=new Map();for(const file of this.exportImages.values()){const group=this.exportsByImage.get(file.imageHash)??[];group.push({path:file.path,size:file.size,sha256:file.sha256});this.exportsByImage.set(file.imageHash,group)}
@@ -206,7 +231,17 @@ export class ScannerService {
         if (!items.length) return items
         // Check the current index once native writes and conflict handling have completed.
         const nativeHashes = this.indexedNativeHashes()
-        return items.filter(item => !item.imageSha256 || !nativeHashes.has(item.imageSha256))
+        const nativeNames = this.indexedNativeCaptureNames()
+        const screenRoot = this.installation && path.join(this.installation.x6GameRoot, 'ScreenShot')
+        return items.filter(item => {
+          if (item.imageSha256 && nativeHashes.has(item.imageSha256)) return false
+          // A ScreenShot export can be re-encoded by the game. The full capture
+          // name is a second display-only match within the same installation.
+          // Keep exactExportCopies/verifiedExportCopies byte-verified for deletion.
+          const name = captureName(item.absolutePath)
+          return !screenRoot || !within(item.absolutePath, screenRoot) || item.kind !== 'high_quality'
+              || !!item.nativeParamToken || !name || !nativeNames.has(name)
+        })
       }
     })
     progress.stage('scan-index')

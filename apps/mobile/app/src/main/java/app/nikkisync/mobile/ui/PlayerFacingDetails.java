@@ -88,6 +88,17 @@ public final class PlayerFacingDetails {
                 JSONObject identity=metadata.optJSONObject("identity");
                 if(identity==null||identity.optString("uid", "").isBlank())return "检测到原始参数，但未识别到所属 UID。请在电脑添加保留 UID 文件夹的原游戏相册后重新扫描。";
             }
+            if ("failed".equals(status) && resolver != null) {
+                switch (resolver.optString("failureCode", "")) {
+                    case "rejectedPhoto": return "解析服务未返回这张原图的参数。可在电脑端「同步设置」中点击「重新解析失败照片」。";
+                    case "attemptLimit": return "这张照片已达到自动重试上限。请稍后在电脑端「同步设置」中点击「重新解析失败照片」。";
+                    case "networkOrTimeout":
+                    case "transientHttp": return "电脑连接解析服务失败，请检查电脑网络后稍后重试。";
+                    case "rateLimited": return "解析服务暂时限流，请稍后再试。";
+                    case "accessOrConfiguration": return "在线解析访问受限，请检查电脑端的在线参数解析设置。";
+                    case "invalidResponse": return "解析服务返回的数据无法读取，请稍后重试。";
+                }
+            }
             if (!"resolved".equals(status) && (embedded || "failed".equals(status)))
                 return "检测到游戏参数，但" + missing + "尚未解码成功。请在电脑端重新扫描并检查参数解析状态。";
             if ("resolved".equals(status) || hasClothes || hasCamera)

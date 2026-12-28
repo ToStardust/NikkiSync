@@ -277,6 +277,9 @@ async function main(): Promise<void> {
         : !resolver ? '本机缺少本地解码组件，在线候补不可用。'
         : state.enabled && nuan5Endpoints.length ? nuan5QueueStatus(runtime.database, nuan5Endpoints) : undefined
       return { ...state, available: !!resolver && !invalidResolverFile, ...(queueNotice ? { queueNotice } : {}) }
+    },retryFailed:()=>{
+      if (!onlineConsent.enabled() || !runtime.metadataResolver || invalidResolverFile) throw new Error('Unavailable')
+      return runtime.metadataResolver.retryFailed()
     },setEnabled:(enabled,version)=>{
       if (enabled && (!resolver || invalidResolverFile)) throw new Error('Online fallback is unavailable')
       if(enabled&&version!==onlineConsent.state().policyVersion)throw new Error('Current privacy policy must be accepted')

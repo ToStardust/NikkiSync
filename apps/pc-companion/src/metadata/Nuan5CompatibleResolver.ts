@@ -92,15 +92,18 @@ function failed(category: string, nextAttemptAt: number | null = null): Metadata
 }
 
 function parseResponse(value: unknown, groups: Map<string, Input[]>): Map<string, DecodedPhoto | null> {
-  if (!Array.isArray(value) || value.length !== groups.size) throw new Error('unexpected response groups')
+  if (!Array.isArray(value) || !value.length || value.length > groups.size) throw new Error('unexpected response groups')
   const seen = new Set<string>()
   const photos = new Map<string, DecodedPhoto | null>()
   for (const pair of value) {
     if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string' || seen.has(pair[0])) throw new Error('invalid response group')
     const group = groups.get(pair[0])
     const rows: unknown = pair[1]
-    if (!group || !Array.isArray(rows) || rows.length !== group.length) throw new Error('unexpected response length')
+    if (!group || !Array.isArray(rows) || rows.length > group.length) throw new Error('unexpected response length')
     seen.add(pair[0])
+    // Without a per-row identifier, even the first row may belong to another photo.
+    // Leave the entire shortened group unmatched for isolated verification.
+    if (rows.length < group.length) continue
     for (let i = 0; i < group.length; i++) {
       const row: unknown = rows[i]
       const photo = recordOf(row)
@@ -142,10 +145,19 @@ export class Nuan5CompatibleResolver implements PhotoMetadataResolver {
       if (duplicate) duplicate.indexes.push(index)
       else inputs.set(input.key, { ...input, indexes: [index] })
     }
-    const list = [...inputs.values()]
+    // Keep ambiguous batch results separate, including reviews resumed after restart.
+    const list: Input[] = []
+    const reviews: Input[] = []
+    const lookup = database.connection.prepare('SELECT outcome FROM nuan5_resolution WHERE endpoint=? AND input_hash=?')
+    for (const input of inputs.values()) {
+      if (input.indexes.some(i => requests[i]?.manualRetry) ||
+          lookup.get(this.endpoint, input.key)?.outcome === 'reviewPending') reviews.push(input)
+      else list.push(input)
+    }
     for (let i = 0; i < list.length; i += BATCH_SIZE) {
       await this.process(list.slice(i, i + BATCH_SIZE), requests, database, outcomes)
     }
+    for (const input of reviews) await this.process([input], requests, database, outcomes)
     return outcomes
   }
 
@@ -206,7 +218,8 @@ export class Nuan5CompatibleResolver implements PhotoMetadataResolver {
           } else if (legacy) {
             cacheLegacy.run(this.endpoint, input.key, legacy)
             setOutcome(input, this.success(JSON.parse(legacy) as DecodedPhoto))
-          } else if (job?.outcome === 'rejectedPhoto' || (job && job.attempt_count >= MAX_ATTEMPTS)) {
+          } else if ((job?.outcome === 'rejectedPhoto' || (job && job.attempt_count >= MAX_ATTEMPTS))
+              && !input.indexes.some(i => requests[i]?.manualRetry && eligible(i))) {
             setOutcome(input, failed(job.outcome === 'rejectedPhoto' ? job.outcome : 'attemptLimit'))
           } else if (paused) {
             setOutcome(input, failed(paused.pause_reason ?? 'endpointWaiting',
@@ -235,11 +248,16 @@ export class Nuan5CompatibleResolver implements PhotoMetadataResolver {
         for (const { input, attempt } of batch) {
           if ('photos' in result) {
             const photo = result.photos.get(input.key)
-            finish.run(0, photo ? 'success' : 'rejectedPhoto', photo ? JSON.stringify(photo) : null, this.endpoint, input.key)
+            if (!photo && batch.length > 1 && attempt < MAX_ATTEMPTS) {
+              finish.run(gate.nextAt, 'reviewPending', null, this.endpoint, input.key)
+              setOutcome(input, failed('reviewPending', gate.nextAt))
+              continue
+            }
+            finish.run(photo ? 0 : Date.now() + 600000, photo ? 'success' : 'rejectedPhoto', photo ? JSON.stringify(photo) : null, this.endpoint, input.key)
             setOutcome(input, photo ? this.success(photo) : failed('rejectedPhoto'))
             continue
           }
-          const nextAt = result.pause ? result.nextAttemptAt : Date.now() + UNCERTAIN_RETRY_MS * 2 ** (attempt - 1)
+          const nextAt = result.pause ? result.nextAttemptAt : Date.now() + UNCERTAIN_RETRY_MS * 2 ** (Math.min(attempt, MAX_ATTEMPTS) - 1)
           finish.run(nextAt ?? 0, result.category, null, this.endpoint, input.key)
           setOutcome(input, failed(result.category, attempt < MAX_ATTEMPTS ? nextAt : null))
         }

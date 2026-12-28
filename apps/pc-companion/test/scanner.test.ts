@@ -84,6 +84,54 @@ test('an exact screenshot copy stays visible until its native photo is ready in 
   }
 })
 
+test('a re-encoded game screenshot is hidden only by a unique parameterized original', async () => {
+  const f = await fixture()
+  const screenFolder = path.join(f.game, 'X6Game', 'ScreenShot')
+  const name = '2026_12_18_23_10_20_4787141.jpeg'
+  const screenshot = path.join(screenFolder, name)
+  const original = path.join(f.uid, 'NikkiPhotos_HighQuality', name)
+  const secondAccount = path.join(f.photos, '10002', 'NikkiPhotos_HighQuality', name)
+  const exportedBytes = Buffer.from([0xff, 0xd8, 0xff, 0xda, 0, 2, 1, 2, 3, 0xff, 0xd9])
+  const originalBytes = Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0xda, 0, 2, 4, 5, 6, 0xff, 0xd9]),
+    Buffer.from('parameter-envelope-data'), Buffer.from([0xff, 0xd9]),
+    Buffer.from(Buffer.alloc(32, 7).toString('base64'))
+  ])
+  await mkdir(screenFolder, { recursive: true })
+  await writeFile(screenshot, exportedBytes)
+  const database = new DatabaseManager(':memory:'); database.initialize()
+  const scanner = new ScannerService(database, { startingPaths: [f.game], runningExecutablePaths: [], watcher: false,
+    stability: { pollIntervalMs: 0, stableChecks: 1, maxWaitMs: 1000 } })
+  const visible = () => database.connection.prepare(`SELECT r.source_path FROM resources r JOIN assets a USING (asset_id)
+    WHERE a.asset_state = 'ready' AND r.stable_state = 'stable' AND r.role = 'source_high_quality'`)
+    .all().map(row => String(row.source_path)).sort()
+  try {
+    await scanner.start()
+    assert.deepEqual(visible(), [screenshot])
+    await writeFile(original, originalBytes)
+    await scanner.rescanPath(original)
+    assert.deepEqual(visible(), [original])
+    assert.equal(scanner.exactExportCopies(original).length, 0, 'a filename match cannot authorize recycling')
+    assert.equal(scanner.verifiedExportCopies().size, 0)
+    await scanner.fullScan()
+    assert.deepEqual(visible(), [original])
+    assert.deepEqual(await readFile(screenshot), exportedBytes)
+    await mkdir(path.dirname(secondAccount), { recursive: true })
+    await writeFile(secondAccount, 'different photo with the same name')
+    await scanner.rescanPath(secondAccount)
+    assert.deepEqual(visible(), [original, secondAccount, screenshot].sort())
+    await rename(secondAccount, secondAccount + '.held')
+    await scanner.rescanPath(secondAccount)
+    assert.deepEqual(visible(), [original])
+    await rename(original, original + '.held')
+    await scanner.rescanPath(original)
+    assert.deepEqual(visible(), [screenshot], 'the surviving export returns when the original is gone')
+    await writeFile(original, 'no parameter envelope')
+    await scanner.rescanPath(original)
+    assert.deepEqual(visible(), [original, screenshot].sort())
+  } finally { await scanner.stop(); database.close(); await rm(f.root, { recursive: true, force: true }) }
+})
+
 test('an installation without photo folders completes an empty scan instead of leaving startup unresolved', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'nikkisync-no-photos-'))
   const game = path.join(root, 'InfinityNikki')

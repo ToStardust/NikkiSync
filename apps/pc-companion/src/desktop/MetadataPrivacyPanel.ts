@@ -4,9 +4,27 @@ export const metadataPrivacyScript=String.raw`(()=>{
  const token=document.querySelector('meta[name="nikkisync-desktop-token"]').content;
  const choice=document.querySelector('#metadata-online-choice'),stateText=document.querySelector('#metadata-online-state');
  const dialog=document.querySelector('#metadata-online-dialog'),enable=document.querySelector('#metadata-online-enable'),disable=document.querySelector('#metadata-online-disable'),cancel=document.querySelector('#metadata-online-cancel'),result=document.querySelector('#metadata-online-result');
+ const retry=document.createElement('button'),notice=document.createElement('p');
+ retry.className='secondary';retry.textContent='重新解析失败照片';retry.disabled=true;
+ notice.className='setting-help';notice.setAttribute('role','status');
+ choice.closest('section').append(retry,notice);
+ const hint='仅复核失败的原图，按当前授权在线解析。失败后需等待 10 分钟，服务限流时可能更久。';
+ retry.onclick=async()=>{
+   retry.disabled=true;notice.textContent='正在检查失败记录…';
+   try{
+     const response=await fetch('/api/privacy/metadata',{method:'POST',headers,body:JSON.stringify({action:'retryFailed'})});
+     if(!response.ok)throw new Error();
+     const data=await response.json();
+     notice.textContent=data.busy?'已在复核中，请保持电脑端运行。':
+       (data.queued?'已加入复核 '+data.queued+' 张，请保持电脑端运行，稍后刷新手机图库。':'当前没有可立即重试的照片。')+
+       (data.cooling?'另有 '+data.cooling+' 张仍在等待，请稍后再试。':'');
+   }catch{notice.textContent='暂时无法重试，请检查在线解析设置和同步服务。';}
+   finally{retry.disabled=!state?.enabled;}
+ };
  let state,busy=false;
  const headers={'x-nikkisync-desktop-token':token,'content-type':'application/json'};
- const paint=()=>{stateText.textContent=state.queueNotice||(state.enabled?'已开启在线参数解析':'已关闭 · 使用本地解析与缓存');enable.hidden=state.enabled||state.available===false;disable.hidden=!state.enabled;};
+ const paint=()=>{stateText.textContent=state.queueNotice||(state.enabled?'已开启在线参数解析':'已关闭 · 使用本地解析与缓存');enable.hidden=state.enabled||state.available===false;disable.hidden=!state.enabled;
+ retry.disabled=!state.enabled||state.available===false;notice.textContent=retry.disabled?'在线复核需先开启在线参数解析。':hint;};
  const close=()=>{if(!busy)window.nikkiDesktop.closeDialog(dialog);};
  const load=async()=>{try{const response=await fetch('/api/privacy/metadata',{headers});if(!response.ok)throw new Error();state=await response.json();paint();choice.disabled=false;}catch{stateText.textContent='暂时无法读取在线解析选择，请重试';choice.disabled=false;}};
  choice.onclick=async()=>{await load();if(!state)return;result.textContent=state.queueNotice||'';document.querySelector('#metadata-online-recipients').textContent=state.recipients.map(r=>(r.name==='NUAN5'?'NUAN5.PRO':r.name)+'\n'+r.endpoint+'\n发送：'+r.fields.join('、')).join('\n\n');window.nikkiDesktop.openDialog(dialog,cancel,choice);};

@@ -223,7 +223,7 @@ public final class ImageLoader {
                 if(photos.thumbnail(client.server(),asset).isFile()||photos.pinned(client.server(),asset).isFile()){if(counted.add(asset.assetId()))count++;continue;}
                 try{
                     if(!photos.thumbnailRoom()){full=true;break;}
-                    if(!ensureThumbnail(client,client.server(),asset,false,ticket)){full=true;break;}
+                     if(!ensureThumbnail(client,client.server(),asset,false,ticket,true)){full=true;break;}
                     if(counted.add(asset.assetId()))count++;
                 }catch(Exception|OutOfMemoryError error){if(error instanceof OutOfMemoryError)cache.evictAll();if(ticket!=warmGeneration.get()||!networkAvailable)break;failed++;}
                 long now=System.currentTimeMillis();if(now-last>=500){last=now;publishWarm(ticket,new OfflineProgress(count,snapshot.size(),true,false,failed),listener);}
@@ -281,12 +281,14 @@ public final class ImageLoader {
                                     try {
                                         if(!shared(server,asset))return;
                                         photos.storePreview(server,asset,temp,()->shared(server,asset));
-                                        if(!photos.thumbnail(server,asset).isFile())photos.storeThumbnail(server,asset,temp,true,()->shared(server,asset));
+                                         if(!photos.thumbnail(server,asset).isFile())
+                                             try{photos.storeThumbnail(server,asset,temp,true,()->shared(server,asset));}
+                                             catch(IOException unavailable){/* The full preview has already been cached. */}
                                         bitmap=photos.readPreview(server,asset);
                                     }finally{temp.delete();}
                                 }catch(IOException unavailable){
                                     if(!bound&&small==null&&!java.util.Objects.equals(PhotoCacheKey.resource(asset,false),PhotoCacheKey.resource(asset,true))
-                                            &&networkAvailable&&!closed&&shared(server,asset)&&ensureThumbnail(client,server,asset,true,0)){
+                                            &&networkAvailable&&!closed&&shared(server,asset)&&ensureThumbnail(client,server,asset,true,0,false)){
                                         Bitmap fallback=photos.readThumbnail(server,asset);
                                         if(fallback!=null&&shared(server,asset))show(target,key,fallback);
                                     }
@@ -295,7 +297,7 @@ public final class ImageLoader {
                             }
                         }else{
                             bitmap=photos.readThumbnail(server,asset);
-                            if(bitmap==null&&allowNetwork&&networkAvailable&&client!=null){ensureThumbnail(client,server,asset,true,0);bitmap=photos.readThumbnail(server,asset);}
+                            if(bitmap==null&&allowNetwork&&networkAvailable&&client!=null){ensureThumbnail(client,server,asset,true,0,true);bitmap=photos.readThumbnail(server,asset);}
                         }
                     }
                     if(bitmap!=null){if(!shared(server,asset))return;cache.put(key,bitmap);show(target,key,bitmap);}
@@ -306,23 +308,44 @@ public final class ImageLoader {
         });
     }
     private void show(ImageView target,String key,Bitmap bitmap){main.post(()->{if(!closed&&key.equals(target.getTag()))target.setImageBitmap(bitmap);});}
-    private boolean ensureThumbnail(NikkiSyncClient client,app.nikkisync.mobile.model.Models.PairedServer server,AssetSummary asset,boolean evict,long ticket)throws Exception{
+    private boolean ensureThumbnail(NikkiSyncClient client,app.nikkisync.mobile.model.Models.PairedServer server,AssetSummary asset,boolean evict,long ticket,boolean allowOriginal)throws Exception{
         if(!shared(server,asset))throw new java.io.IOException("Photo outside shared library");
         synchronized(downloadLocks[(PhotoCacheKey.thumbnail(server,asset).hashCode()&0x7fffffff)%downloadLocks.length]){
             if(photos.thumbnail(server,asset).isFile()||photos.pinned(server,asset).isFile())return true;
             if(ensureLocalThumbnail(server,asset,evict))return true;
-            File temp=downloadPhoto(client,asset,false,ticket);
-            try{if(!shared(server,asset))throw new java.io.IOException("Photo outside shared library");return photos.storeThumbnail(server,asset,temp,evict,()->shared(server,asset));}finally{temp.delete();}
+            try {
+                return downloadThumbnail(client,server,asset,evict,ticket,false);
+            } catch (IOException unavailable) {
+                // The original has its own resource ID and verified content hash.
+                // Resize it into the small cache so future visits stay offline.
+                if(!allowOriginal||asset.fullPreviewResourceId()==null
+                        ||java.util.Objects.equals(PhotoCacheKey.resource(asset,false),PhotoCacheKey.resource(asset,true))
+                        ||closed||!networkAvailable||!shared(server,asset)||Thread.currentThread().isInterrupted()
+                        ||(ticket!=0&&ticket!=warmGeneration.get()))throw unavailable;
+                return downloadThumbnail(client,server,asset,evict,ticket,true);
+            }
         }
+    }
+    private boolean downloadThumbnail(NikkiSyncClient client,app.nikkisync.mobile.model.Models.PairedServer server,AssetSummary asset,boolean evict,long ticket,boolean original)throws Exception{
+        File temp=downloadPhoto(client,asset,original,ticket);
+        try {
+            if(!shared(server,asset))throw new IOException("Photo outside shared library");
+            return photos.storeThumbnail(server,asset,temp,evict,()->shared(server,asset));
+        } finally {temp.delete();}
     }
     private boolean ensureLocalThumbnail(app.nikkisync.mobile.model.Models.PairedServer server,AssetSummary asset,boolean evict)throws Exception{
         if(photos.thumbnail(server,asset).isFile()||photos.pinned(server,asset).isFile())return true;
-        File large=photos.preview(server,asset);if(large.isFile())return photos.storeThumbnail(server,asset,large,evict,()->shared(server,asset));
+        File large=photos.preview(server,asset);
+        if(large.isFile())try{return photos.storeThumbnail(server,asset,large,evict,()->shared(server,asset));}
+        catch(IOException unavailable){/* A bad cached preview must not block a fresh thumbnail. */}
         File legacy=diskFile(assetKey(server,asset));if(!legacy.isFile())legacy=pinnedFile(assetKey(server,asset));if(!legacy.isFile())return false;
         // Migrate only the exact old revision, and validate a known source hash before trusting it.
         String expected=PhotoCacheKey.contentHash(asset,false);if(expected!=null&&!expected.equals(fileHash(legacy)))return false;
-        if(!photos.storeThumbnail(server,asset,legacy,evict,()->shared(server,asset)))return false;
-        if(java.util.Objects.equals(PhotoCacheKey.resource(asset,false),PhotoCacheKey.resource(asset,true)))photos.storePreview(server,asset,legacy,()->shared(server,asset));
+        try {
+            if(!photos.storeThumbnail(server,asset,legacy,evict,()->shared(server,asset)))return false;
+        } catch(IOException unavailable){return false;}
+        if(java.util.Objects.equals(PhotoCacheKey.resource(asset,false),PhotoCacheKey.resource(asset,true)))
+            try{photos.storePreview(server,asset,legacy,()->shared(server,asset));}catch(IOException unavailable){/* Thumbnail is already available. */}
         // Keep bounded v1 entries for older organizer/favorite snapshots, whose keys lack content hashes.
         // They age out under the existing legacy budget; a migration never erases a pending preview.
         return true;

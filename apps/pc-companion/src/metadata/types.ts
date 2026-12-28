@@ -23,6 +23,8 @@ export interface PhotoMetadataResolveRequest {
   isCurrent?: () => boolean
   /** A refresh of a previously decoded local result must stay on this machine. */
   localOnly?: boolean
+  /** Local scheduling hint. Never included in the online payload. */
+  manualRetry?: boolean
   assetId: string
   uid: string
   sourcePhotoPath?: string

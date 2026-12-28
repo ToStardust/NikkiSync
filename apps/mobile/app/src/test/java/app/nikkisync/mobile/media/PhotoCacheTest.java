@@ -119,6 +119,46 @@ public class PhotoCacheTest {
         }finally{loader.shutdown();}
     }
 
+    @Test public void missingThumbnailFallsBackToVerifiedOriginalAndRemainsAvailableOffline() throws Exception {
+        var context=RuntimeEnvironment.getApplication();byte[] original=jpeg(1600,1200);
+        List<String> requests=Collections.synchronizedList(new ArrayList<>());
+        ImageLoader loader=new ImageLoader(context,(client,photo,id)->{
+            requests.add(id);
+            return id.equals("preview")?connection(new ByteArrayInputStream(new byte[0]),0,404):connection(original);
+        });
+        try {
+            var photo=asset("fallback-missing",1,"a".repeat(64),hash(original));
+            var client=new NikkiSyncClient(PC,null);var view=new ImageView(context);
+            loader.load(client,photo,view);await(()->view.getDrawable()!=null);
+            assertEquals(List.of("preview","original"),requests);
+            assertEquals(512,view.getDrawable().getIntrinsicWidth());
+            assertTrue(loader.photos.thumbnail(PC,photo).isFile());
+            loader.setNetworkAvailable(false);
+            loader.trimMemory();
+            var offline=new ImageView(context);loader.loadOffline(PC,photo,offline);
+            await(()->offline.getDrawable()!=null);
+            assertEquals(List.of("preview","original"),requests);
+        } finally {loader.shutdown();}
+    }
+
+    @Test public void undecodableThumbnailUsesOriginalDuringOfflineCacheFill() throws Exception {
+        var context=RuntimeEnvironment.getApplication();byte[] thumbnail={1,2,3},original=jpeg(80,60);
+        List<String> requests=Collections.synchronizedList(new ArrayList<>());
+        ImageLoader loader=new ImageLoader(context,(client,photo,id)->{
+            requests.add(id);return connection(id.equals("preview")?thumbnail:original);
+        });
+        try {
+            var photo=asset("fallback-invalid",1,hash(thumbnail),hash(original));
+            var client=new NikkiSyncClient(PC,null);
+            loader.warmThumbnails(client,List.of(photo),null);
+            await(()->loader.offlineProgress().cached()==1&&!loader.offlineProgress().running());
+            assertEquals(0,loader.offlineProgress().failed());
+            assertEquals(List.of("preview","original"),requests);
+            var view=new ImageView(context);loader.load(client,photo,view);await(()->view.getDrawable()!=null);
+            assertEquals(List.of("preview","original"),requests);
+        } finally {loader.shutdown();}
+    }
+
     @Test public void excludedAccountPendingPreviewStillOpensWhileThePhoneIsOnline()throws Exception{
         var context=RuntimeEnvironment.getApplication();AtomicInteger requests=new AtomicInteger();ImageLoader loader=new ImageLoader(context,(client,photo,id)->{requests.incrementAndGet();throw new IOException("excluded network request");});File file=source(jpeg(40,30));
         try{var photo=asset("excluded-pending",1,"a".repeat(64));loader.photos.storeThumbnail(PC,photo,file,true);loader.pinForOrganizer(PC,photo);loader.reconcileLibraryIds(PC,List.of(photo.assetId()),List.of());
@@ -147,9 +187,9 @@ public class PhotoCacheTest {
             var client=new NikkiSyncClient(PC,null);var items=List.of(asset("queued-retry",1,"a".repeat(64)));loader.warmThumbnails(client,items,null);await(()->loader.offlineProgress().failed()==1&&!loader.offlineProgress().running());
             var field=ImageLoader.class.getDeclaredField("offlineExecutor");field.setAccessible(true);var worker=(java.util.concurrent.ExecutorService)field.get(loader);worker.submit(()->{}).get();
             worker.execute(()->{try{release.await();}catch(InterruptedException ignored){}});
-            var retry=ImageLoader.class.getDeclaredField("warmRetryAt");retry.setAccessible(true);retry.setLong(loader,0);loader.warmThumbnails(client,items,null);loader.warmThumbnails(client,items,null);release.countDown();worker.submit(()->{}).get();assertEquals(2,requests.get());
-            retry.setLong(loader,0);loader.warmThumbnails(client,items,null);worker.submit(()->{}).get();assertEquals(3,requests.get());
-            retry.setLong(loader,0);loader.warmThumbnails(client,items,null);worker.submit(()->{}).get();assertEquals(3,requests.get());
+            var retry=ImageLoader.class.getDeclaredField("warmRetryAt");retry.setAccessible(true);retry.setLong(loader,0);loader.warmThumbnails(client,items,null);loader.warmThumbnails(client,items,null);release.countDown();worker.submit(()->{}).get();assertEquals(4,requests.get());
+            retry.setLong(loader,0);loader.warmThumbnails(client,items,null);worker.submit(()->{}).get();assertEquals(6,requests.get());
+            retry.setLong(loader,0);loader.warmThumbnails(client,items,null);worker.submit(()->{}).get();assertEquals(6,requests.get());
         }finally{release.countDown();loader.shutdown();}
     }
     @Test public void foregroundThumbnailsPublishedDuringFillAreIncludedInProgress()throws Exception{
@@ -179,8 +219,8 @@ public class PhotoCacheTest {
         ImageLoader loader=new ImageLoader(context,(client,photo,id)->{requests.incrementAndGet();if(fail.get())throw new IOException("generated transient failure");return connection(bytes);});
         try{
             var client=new NikkiSyncClient(PC,null);var items=List.of(asset("retry-fill",1,hash(bytes)));loader.warmThumbnails(client,items,null);await(()->loader.offlineProgress().failed()==1&&!loader.offlineProgress().running());
-            loader.warmThumbnails(client,items,null);Thread.sleep(40);assertEquals(1,requests.get());
-            fail.set(false);var retry=ImageLoader.class.getDeclaredField("warmRetryAt");retry.setAccessible(true);retry.setLong(loader,0);loader.warmThumbnails(client,items,null);await(()->loader.offlineProgress().cached()==1&&!loader.offlineProgress().running());assertEquals(2,requests.get());
+            loader.warmThumbnails(client,items,null);Thread.sleep(40);assertEquals(2,requests.get());
+            fail.set(false);var retry=ImageLoader.class.getDeclaredField("warmRetryAt");retry.setAccessible(true);retry.setLong(loader,0);loader.warmThumbnails(client,items,null);await(()->loader.offlineProgress().cached()==1&&!loader.offlineProgress().running());assertEquals(3,requests.get());
         }finally{loader.shutdown();}
     }
     @Test public void temporaryMemoryAndReadFailuresDoNotDeleteValidOfflineImages()throws Exception{
@@ -226,8 +266,11 @@ public class PhotoCacheTest {
     }
     static final PairedServer PC=new PairedServer("photo-cache-pc","PC","invalid.local",28080,"cert","","",0);
     static AssetSummary asset(String id,long revision,String hash)throws Exception {
+        return asset(id,revision,hash,hash);
+    }
+    static AssetSummary asset(String id,long revision,String thumbnailHash,String originalHash)throws Exception {
         return JsonCodec.assetPage("{\"items\":[{\"assetId\":\""+id+"\",\"type\":\"photo\",\"state\":\"ready\",\"revision\":"+revision+
-            ",\"previewResourceId\":\"preview\",\"previewSha256\":\""+hash+"\",\"fullPreviewResourceId\":\"original\",\"fullPreviewSha256\":\""+hash+"\"}],\"libraryRevision\":1}").items().get(0);
+            ",\"previewResourceId\":\"preview\",\"previewSha256\":\""+thumbnailHash+"\",\"fullPreviewResourceId\":\"original\",\"fullPreviewSha256\":\""+originalHash+"\"}],\"libraryRevision\":1}").items().get(0);
     }
     static byte[] jpeg(int width,int height)throws Exception {
         Bitmap b=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888);b.eraseColor(Color.MAGENTA);
@@ -352,7 +395,7 @@ public class PhotoCacheTest {
         try{
             var good=asset("corrupt",1,hash(bytes));File target=loader.photos.thumbnail(PC,good);target.getParentFile().mkdirs();try(var out=new FileOutputStream(target)){out.write(new byte[]{1,2,3});}
             ImageView view=new ImageView(context);loader.load(new NikkiSyncClient(PC,null),good,view);await(()->view.getDrawable()!=null);assertEquals(1,requests.get());
-            var wrong=asset("bad-hash",1,"f".repeat(64));loader.load(new NikkiSyncClient(PC,null),wrong,new ImageView(context));await(()->requests.get()==2);Thread.sleep(80);
+            var wrong=asset("bad-hash",1,"f".repeat(64));loader.load(new NikkiSyncClient(PC,null),wrong,new ImageView(context));await(()->requests.get()==3);Thread.sleep(80);
             assertFalse(loader.photos.thumbnail(PC,wrong).exists());
         }finally{loader.shutdown();}
     }

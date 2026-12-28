@@ -22,6 +22,7 @@ export interface DesktopControlServerConfig {
   scanDirectories?:ExtraScanDirectories
   metadataPrivacy?: {
     getState(): {enabled:boolean;policyVersion:string;recipients:MetadataRecipient[]}
+    retryFailed?(): {queued:number;cooling?:number;busy?:boolean}
     setEnabled(enabled:boolean,policyVersion?:string):void
   }
   legalDocuments?: Record<string,string>
@@ -151,6 +152,9 @@ export function createDesktopControlServer(config: DesktopControlServerConfig): 
             for await(const chunk of request){const bytes=Buffer.from(chunk);size+=bytes.length;if(size>4096){json(response,413,{error:'too_large'});return}chunks.push(bytes)}
             try{
               const data=JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string,unknown>
+              if(data.action==='retryFailed' && config.metadataPrivacy.retryFailed && Object.keys(data).length===1){
+                json(response,200,config.metadataPrivacy.retryFailed());return
+              }
               if(typeof data.enabled!=='boolean'||(data.policyVersion!==undefined&&typeof data.policyVersion!=='string'))throw new Error()
               config.metadataPrivacy.setEnabled(data.enabled,data.policyVersion as string|undefined)
             }catch{json(response,400,{error:'choice_not_saved'});return}

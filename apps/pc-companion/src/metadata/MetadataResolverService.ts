@@ -100,6 +100,31 @@ export class MetadataResolverService {
     this.timer = undefined
   }
 
+  private manualIds: string[] = []
+  private reviewing = false
+
+  retryFailed() {
+    if (this.stopped || !this.config.enabled || !this.config.canResolve()) throw new Error('Unavailable')
+    if (this.reviewing || this.manualIds.length) return { busy: true, queued: this.manualIds.length }
+    const rows = this.database.connection.prepare(`
+      SELECT asset_id, json_extract(metadata_json,'$.raw.resolver.lastAttemptAt') AS attempted,
+        json_extract(metadata_json,'$.raw.resolver.nextAttemptAt') AS due
+      FROM assets WHERE asset_type='photo' AND asset_state <> 'deleted' AND uid <> ''
+        AND json_valid(metadata_json) AND json_extract(metadata_json,'$.raw.nativeParamToken') <> ''
+        AND json_extract(metadata_json,'$.raw.resolver.status')='failed'
+        AND json_extract(metadata_json,'$.raw.resolver.error') IN
+          ('rejectedPhoto','attemptLimit','networkOrTimeout','transientHttp','rateLimited','interrupted')
+      ORDER BY discovered_at DESC`).all() as {asset_id:string;attempted:string;due:number}[]
+    const now = Date.now()
+    this.manualIds = rows.filter(row => !(row.due > now || Date.parse(row.attempted) + 600000 > now)).map(row => row.asset_id)
+    const queued = this.manualIds.length
+    if (queued) {
+      this.reconsider()
+      setImmediate(() => { void this.runOnce().catch(() => {}) })
+    }
+    return { queued, cooling: rows.length - queued }
+  }
+
   reconsider(): void {
     this.checked = undefined
     this.sweep = undefined
@@ -108,7 +133,9 @@ export class MetadataResolverService {
   async runOnce(): Promise<number> {
     if (this.running || this.stopped || !this.config.enabled || !this.config.canResolve()) return 0
     const revision = this.reads.currentRevision(), provider = this.resolver.id, version = this.resolver.version
-    if (this.checked?.revision === revision && this.checked.provider === provider && this.checked.version === version && Date.now() < this.checked.retryAt) return 0
+    const manual = this.manualIds.length > 0
+    if (!manual && this.checked?.revision === revision && this.checked.provider === provider && this.checked.version === version && Date.now() < this.checked.retryAt) return 0
+    this.reviewing = manual
     this.running = true
     const controller = this.activeRun = new AbortController()
     let resolved = 0, attempts = 0, retryAt = Infinity
@@ -141,7 +168,7 @@ export class MetadataResolverService {
         const terminal = error instanceof MetadataResolutionFailure
           && ['invalidInput', 'rejectedPhoto', 'attemptLimit'].includes(error.category)
         const prior = metadataOf(this.assets.getById(assetId)!).raw?.resolver
-        if (prior?.status === 'failed' && prior.provider === provider && prior.providerVersion === version
+        if (!manual && prior?.status === 'failed' && prior.provider === provider && prior.providerVersion === version
           && prior.inputFingerprint === fingerprint && prior.error === message
           && prior.nextAttemptAt === (nextAttemptAt ?? 0) && prior.terminal === terminal) return
         recordMutation(this.assets.updateMetadata(assetId, { raw: { resolver: {
@@ -178,7 +205,14 @@ export class MetadataResolverService {
     try {
       while (attempts < batchSize && visited < visitBudget && !this.stopped && this.config.canResolve()) {
         const pageSize = Math.min(batchSize, visitBudget - visited)
-        const candidates = this.assets.listMetadataResolutionCandidates(pageSize, after)
+        const candidates = manual
+          ? this.manualIds.splice(0, Math.min(10, pageSize)).flatMap(id => {
+              const row = this.assets.getById(id)
+              const state = row && metadataOf(row).raw?.resolver
+              return row && row.asset_state !== 'deleted' && state?.status === 'failed'
+                && !(Date.parse(state.lastAttemptAt) + 600000 > Date.now()) && !(state.nextAttemptAt > Date.now()) ? [row] : []
+            })
+          : this.assets.listMetadataResolutionCandidates(pageSize, after)
         if (candidates.length === 0) { exhausted = true; break }
         for (const row of candidates) {
           if(controller.signal.aborted || !this.config.canResolve()) return resolved
@@ -219,7 +253,7 @@ export class MetadataResolverService {
           if (resolvedSameInput && !refreshLocal
             && (this.resolver.usesPhotoFile || (state?.provider === this.resolver.id && providerVersionMatches))
           ) continue
-          if (state?.status === 'failed'
+          if (!manual && state?.status === 'failed'
             && state?.provider === this.resolver.id
             && providerVersionMatches
             && state?.inputFingerprint === fingerprint) {
@@ -237,6 +271,7 @@ export class MetadataResolverService {
             : undefined
           const request: PhotoMetadataResolveRequest = {
             assetId, uid, nativeParamToken: token, signal: controller.signal, isCurrent: inputIsCurrent,
+            ...(manual ? { manualRetry: true } : {}),
             ...(refreshLocal ? { localOnly: true } : {}),
             ...(typeof original?.source_path === 'string' && typeof original.sha256 === 'string'
               ? { sourcePhotoPath: original.source_path, sourcePhotoSha256: original.sha256 } : {}),
@@ -254,6 +289,7 @@ export class MetadataResolverService {
           } catch (reason) { outcome = { status: 'rejected', reason } }
           applyResult(work, outcome)
         }
+        if (manual) break
         if (candidates.length < pageSize && attempts < batchSize) { exhausted = true; break }
       }
       if (pending.length && this.resolver.resolveBatch) {
@@ -272,6 +308,8 @@ export class MetadataResolverService {
     } finally {
       this.activeRun = undefined
       this.running = false
+      this.reviewing = false
+      if (manual || this.manualIds.length) this.reconsider()
       if (attempts) this.config.onWorkSettled()
     }
   }

@@ -41,6 +41,11 @@ function publicMetadata(value: InfinityPhotoMetadata | undefined): InfinityPhoto
     delete raw.resolverResponse
     if (raw.resolver && typeof raw.resolver === 'object' && !Array.isArray(raw.resolver)) {
       const resolver = { ...(raw.resolver as Record<string, unknown>) }
+      delete resolver.failureCode
+      if (resolver.status === 'failed' && typeof resolver.error === 'string' &&
+          ['rejectedPhoto','attemptLimit','networkOrTimeout','transientHttp','rateLimited','accessOrConfiguration','invalidResponse'].includes(resolver.error)) {
+        resolver.failureCode = resolver.error
+      }
       delete resolver.error
       raw.resolver = resolver
     }

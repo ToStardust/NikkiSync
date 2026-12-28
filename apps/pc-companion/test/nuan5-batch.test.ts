@@ -110,14 +110,67 @@ test('429 pauses other inputs across restart, then partial success is cached and
     assert.deepEqual(retried.map(result => result.status), ['rejected', 'fulfilled', 'fulfilled'])
     assert.equal(Object.values(host.batches[1]!).flat().length, 2)
     context.mock.timers.tick(60_000)
+    const [review] = await resolve(rejected)
+    assert.equal(review!.status, 'rejected')
+    assert.deepEqual(Object.values(host.batches[2]!).flat().map(([hash]) => hash), [rejected.nativeParamNuan5Md5])
+    context.mock.timers.tick(60_000)
     const reused = await resolve(first, rejected, newcomer)
     assert.deepEqual(reused.map(result => result.status), ['fulfilled', 'rejected', 'fulfilled'])
-    assert.deepEqual(Object.values(host.batches[2]!).flat().map(([hash]) => hash), [newcomer.nativeParamNuan5Md5])
+    assert.deepEqual(Object.values(host.batches[3]!).flat().map(([hash]) => hash), [newcomer.nativeParamNuan5Md5])
   } finally {
     db.close()
     await host.close()
     await rm(folder, { recursive: true, force: true })
   }
+})
+
+test('shortened UID batch never assigns the wrong photo and rechecks independently', async () => {
+  const host = await mock((response, photos) => {
+    const [uid, rows] = Object.entries(photos)[0]!
+    if (rows.length > 1) response.end(JSON.stringify([[uid, [{focal:99}]]]))
+    else reply(response, photos)
+  })
+  const db = new DatabaseManager(':memory:')
+  try {
+    db.initialize()
+    const resolver = new Nuan5CompatibleResolver({endpoint:host.endpoint})
+    const pair = [request(1),request(4)]
+    const initial = await resolver.resolveBatch(pair,db)
+    assert.ok(initial.every(item=>item.status==='rejected' && item.reason.category==='reviewPending'))
+    assert.ok((await resolver.resolveBatch(pair,db)).every(item=>item.status==='fulfilled'))
+    assert.deepEqual(host.batches.map(batch=>Object.values(batch).flat().length),[2,1,1])
+  } finally { db.close(); await host.close() }
+})
+
+test('manual review restores legacy blocked jobs without sending successful inputs', async () => {
+  const host = await mock((response, photos) => reply(response, photos))
+  const db = new DatabaseManager(':memory:')
+  try {
+    db.initialize()
+    const resolver = new Nuan5CompatibleResolver({ endpoint: host.endpoint })
+    const service = new MetadataResolverService(db, resolver)
+    const assets = new AssetRepository(db)
+    for (const i of [1,2,3]) {
+      const r = request(i)
+      assets.create({assetId:r.assetId, assetType:'photo', uid:r.uid, discoveredAt:new Date().toISOString(),
+        metadataSchemaVersion:1, metadata:{schemaVersion:1,identity:{uid:r.uid},capture:{},camera:{},
+          raw:{nativeParamToken:r.nativeParamToken,nativeParamPayload:r.nativeParamPayload,nativeParamNuan5Md5:r.nativeParamNuan5Md5}}})
+    }
+    assert.equal(await service.runOnce(),3)
+    const jobs = db.connection.prepare('SELECT input_hash FROM nuan5_resolution ORDER BY rowid').all()
+    for (const i of [1,2]) {
+      const code = i===1?'rejectedPhoto':'attemptLimit'
+      db.connection.prepare('UPDATE nuan5_resolution SET attempt_count=3,outcome=?,response_json=NULL WHERE input_hash=?')
+        .run(i===1?code:'networkOrTimeout',jobs[i-1]!.input_hash)
+      assets.updateMetadata(request(i).assetId,{raw:{resolver:{status:'failed',terminal:true,error:code,lastAttemptAt:'2020-01-01T00:00:00Z'}}})
+    }
+    assert.equal(service.retryFailed().queued,2)
+    assert.ok(service.retryFailed().busy)
+    assert.equal(await service.runOnce(),2)
+    assert.equal(service.retryFailed().queued,0)
+    assert.deepEqual(host.batches.map(batch=>Object.values(batch).flat().length),[3,1,1])
+    service.stop()
+  } finally { db.close(); await host.close() }
 })
 
 test('temporary HTTP failures spend a durable attempt before sending and stop after three', async context => {

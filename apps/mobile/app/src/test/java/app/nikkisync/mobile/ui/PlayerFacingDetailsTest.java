@@ -7,6 +7,12 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public final class PlayerFacingDetailsTest {
+    @Test public void showsSafeRetryReasons() {
+        String json = "{\"raw\":{\"resolver\":{\"status\":\"failed\",\"failureCode\":\"rejectedPhoto\"}}}";
+        assertTrue(PlayerFacingDetails.metadataNotice(json).contains("重新解析失败照片"));
+        assertTrue(PlayerFacingDetails.metadataNotice(json.replace("rejectedPhoto","attemptLimit")).contains("重试上限"));
+        assertTrue(PlayerFacingDetails.metadataNotice(json.replace("rejectedPhoto","rateLimited")).contains("限流"));
+    }
     @Test public void sourcePhotoShowsDateVersionAndLiveWithoutDimensionsOrIds() {
         AssetSummary asset = new AssetSummary("internal-99", "photo", "ready", "2026-09-25T10:20:00Z",
                 "12345", 7, 3840, 2160, true, true, null, null, "2.9", "inferred");
