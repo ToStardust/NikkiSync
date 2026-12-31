@@ -1,1 +1,10 @@
-{"Schema":1,"AppId":"app.nikkisync.mobile","Version":"1.0.44","VersionCode":75,"DownloadUrl":"https://github.com/ToStardust/NikkiSync/releases/download/windows-update-20261129/MomoCamera-Android-1.0.44.apk","Sha256":"43c741eea274729217d34ef4d951fdc56e13c8924526028106a657684d1cf1d0","Size":23209972,"Notes":"原图、高清预览、视频与实况支持任务内断点续传。带拍摄参数的 JPEG 请搭配 1.0.44 或更新的电脑端。"}
+{
+  "Schema": 1,
+  "AppId": "app.nikkisync.mobile",
+  "Version": "1.0.48",
+  "VersionCode": 80,
+  "DownloadUrl": "https://github.com/ToStardust/NikkiSync/releases/download/v1.0.48-public-beta.1/MomoCamera-Android-1.0.48.apk",
+  "Sha256": "4df5a77c11cbb0255be730df3620e7271aa88e6ecb487d8b0cff31b5db10e6b6",
+  "Size": 23278741,
+  "Notes": "优化电脑连接主页、安卓图库和多选操作，修复预览返回时取消多选偶尔无响应的问题。改进大相册增量同步、离线缓存、连接诊断和批量删除恢复。建议电脑端与安卓端一起更新。"
+}
