@@ -34,10 +34,11 @@
   </view>
   <view wx:if="{{!photos.length}}" class="empty-card glass-surface">
     <view class="empty-camera" aria-hidden="{{true}}"><view></view></view>
-    <view class="empty-title">{{busy ? (connected ? '正在读取电脑照片' : '正在连接电脑') : !connected ? '连接你的电脑' : filterActive ? '没有符合条件的照片' : '还没有照片'}}</view>
-    <view class="empty-copy">{{busy ? '照片加载后会显示在这里' : !connected ? '在电脑端点击「微信下载照片」，然后扫码连接。' : filterActive ? '换个服装名称或日期试试' : '在无限暖暖里拍下第一张照片吧。'}}</view>
+    <view class="empty-title">{{busy ? (connected ? '正在读取电脑照片' : '正在连接电脑') : !connected ? (connectionTitle || '连接你的电脑') : filterActive ? '没有符合条件的照片' : '还没有照片'}}</view>
+    <view wx:if="{{connectionTitle && !connected && !busy}}" class="connection-guidance" aria-live="polite">{{message}}</view>
+    <view wx:else class="empty-copy">{{busy ? '照片加载后会显示在这里' : !connected ? '在电脑端点击「微信下载照片」，然后扫码连接。' : filterActive ? '换个服装名称或日期试试' : '在无限暖暖里拍下第一张照片吧。'}}</view>
     <button wx:if="{{filterActive && !busy}}" class="secondary-action" bindtap="clearFilters">清除筛选</button>
-    <button wx:if="{{!connected}}" class="primary-action" bindtap="scanPc" loading="{{busy}}" disabled="{{busy}}">扫码连接电脑</button>
+    <button wx:if="{{!connected}}" class="{{resumeAvailable ? 'secondary-action' : 'primary-action'}}" bindtap="scanPc" loading="{{busy}}" disabled="{{busy}}">{{connectionTitle || resumeAvailable ? '重新扫码' : '扫码连接电脑'}}</button>
   </view>
   <block wx:else>
     <view class="section-heading">
@@ -58,7 +59,7 @@
     </view>
     </view>
   </block>
-  <view wx:if="{{message || (busy && photos.length)}}" class="gallery-message" aria-live="polite">{{busy && photos.length ? '正在载入预览 · ' + loaded + ' / ' + photos.length : message}}</view>
+  <view wx:if="{{(message && (!connectionTitle || photos.length)) || (busy && photos.length)}}" class="gallery-message" aria-live="polite">{{busy && photos.length ? '正在载入预览 · ' + loaded + ' / ' + photos.length : message}}</view>
   <view wx:if="{{connectionDiagnostic}}" class="connection-diagnostic">连接诊断 {{connectionDiagnostic}}</view>
   <view class="pagination" wx:if="{{connected && photos.length}}">
     <button class="secondary-action" bindtap="previousPage" disabled="{{busy || saving || infoLoading || hdLoading || pageStart === 1}}">‹ 上一页</button>
@@ -115,12 +116,13 @@
     <view class="sheet-grabber"></view>
     <view class="sheet-heading"><text>我的电脑</text><button class="sheet-close" bindtap="closeConnection" aria-label="关闭连接面板">×</button></view>
     <view class="connection-card glass-surface">
-      <view class="sheet-state"><view class="status-dot {{connected ? 'online' : ''}}"></view>{{busy ? '正在连接' : connected ? '电脑已连接' : '等待连接'}}</view>
+      <view class="sheet-state"><view class="status-dot {{connected ? 'online' : ''}}"></view>{{busy ? '正在连接' : connected ? '电脑已连接' : (connectionTitle || '等待连接')}}</view>
       <view class="sheet-caption">{{connected ? total + ' 张照片' : '手机与电脑需连接同一 Wi-Fi'}}</view>
     </view>
     <view wx:if="{{message}}" class="sheet-message">{{message}}</view>
     <view wx:if="{{connectionDiagnostic}}" class="connection-diagnostic">连接诊断 {{connectionDiagnostic}}</view>
-    <button class="primary-action" bindtap="scanPc" disabled="{{busy || saving || infoLoading || hdLoading}}" loading="{{busy}}">{{connected ? '重新扫码' : '扫码连接电脑'}}</button>
+    <button wx:if="{{resumeAvailable && !connected}}" class="primary-action" bindtap="resumeConnection" disabled="{{busy}}" loading="{{busy}}">重试连接</button>
+    <button class="{{resumeAvailable ? 'secondary-action' : 'primary-action'}}" bindtap="scanPc" disabled="{{busy || saving || infoLoading || hdLoading}}" loading="{{busy && !resumeAvailable}}">{{connected || connectionTitle || resumeAvailable ? '重新扫码' : '扫码连接电脑'}}</button>
     <view class="privacy-copy">请勿转发连接二维码。连接码过期后，请在电脑重新生成。</view>
   </view>
   <view wx:if="{{popupMode === 'viewer'}}" class="viewer {{reduceMotion ? 'reduce-motion' : ''}}" bindtap="toggleViewerChrome">

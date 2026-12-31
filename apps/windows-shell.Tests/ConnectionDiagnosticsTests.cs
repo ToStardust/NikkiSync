@@ -37,6 +37,111 @@ public sealed class ConnectionDiagnosticsTests:IDisposable
     public ConnectionDiagnosticsTests()=>Directory.CreateDirectory(_root);
     public void Dispose(){var full=Path.GetFullPath(_root);Assert.StartsWith(Path.GetFullPath(Path.GetTempPath()),full);Assert.StartsWith("MomoDiagTests-",Path.GetFileName(full));Directory.Delete(full,true);}
     private string FileAt(string name)=>Path.Combine(_root,name);
+    private sealed class TextCollector(string text):IConnectionDiagnosticCollector
+    {
+        public Task<DiagnosticCollection> CollectAsync(int port,CancellationToken ct)=>Task.FromResult(new DiagnosticCollection("ok",text));
+    }
+    private static string Contents(ZipArchive zip,string name)
+    {
+        using var reader=new StreamReader(zip.GetEntry(name)!.Open());
+        return reader.ReadToEnd();
+    }
+    [Fact]
+    public async Task EmbeddedCollectorThroughLoopbackKeepsOnlySanitizedConnectionEvidence()
+    {
+        using var listener=new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback,0);
+        listener.Start();
+        int port=((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(55));
+        async Task ServeStatus()
+        {
+            using var client=await listener.AcceptTcpClientAsync(deadline.Token);
+            var stream=client.GetStream();
+            using var reader=new StreamReader(stream,Encoding.ASCII,leaveOpen:true);
+            while(await reader.ReadLineAsync(deadline.Token) is { Length: > 0 }) { }
+            var body=JsonSerializer.Serialize(new{service="ready",host="192.0.2.67",port,miniProgramPort=port,
+                miniProgramState="waiting",miniProgramTcpConnections=0,miniProgramAddressMatch=false,detail="private-key"});
+            await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{body}"),deadline.Token);
+        }
+        var serving=ServeStatus();
+        await ConnectionDiagnosticsPackage.ExportAsync(FileAt("export.zip"),_root,port,new("1.0.47",42),
+            new ConnectionDiagnosticsCollector(),deadline.Token);
+        using var zip=ZipFile.OpenRead(FileAt("export.zip"));
+        Assert.NotNull(zip.GetEntry("ConnectionReport.txt"));
+        await serving;
+        var text=Contents(zip,"ConnectionReport.txt");
+        Assert.True(text.Contains("diagnostic report v6") && text.Contains($"Shared App listener: TCP {port}"));
+        Assert.True(text.Contains("Mini Program session: waiting") && text.Contains("last QR: 0"));
+        Assert.Contains("Current address in Mini Program QR: no",text.Split(Environment.NewLine));
+        Assert.False(text.Contains("192.0.2.67") || text.Contains("private-key") || text.Contains("IPv4:"));
+        using var summary=JsonDocument.Parse(Contents(zip,"DiagnosticSummary.json"));
+        Assert.Equal("included",summary.RootElement.GetProperty("files").GetProperty("connectionCheck").GetString());
+    }
+    [Theory]
+    [InlineData("v5")]
+    [InlineData("v6")]
+    public async Task ReportRequiresKnownWholeLinesEvenWithAValidHeader(string version)
+    {
+        var report="MomoCamera connection diagnostic report "+version+"\r\n"+
+            "Desktop status: ready\n  Shared App listener: TCP 28080\n  Mini Program connections routed since the last QR: 0\n"+
+            "  Mini Program session: waiting\n  Adapter #1: private-user, Up\n"+
+            "    IPv4: 10.2.3.4 / mask: 255.255.255.0\n    Gateways: 10.2.3.1\n"+
+            "Running assistant versions: 10.2.3.4\nOS version: 10.2.3.4\n"+
+            "  Mini Program session: connected private-key\n  Candidate listener: 10.2.3.4:28081\n"+
+            "  Local rule modification policy: OK\0private-policy\nDesktop status: ready private-tail\n"+
+            "  Mini Program connections routed since the last QR: 123456789012345\n"+
+            "  TCP listener executable: C:\\private-user\\file.exe\nprivate-qr 参数";
+        File.WriteAllText(FileAt("startup-error.log"),"""{"code":"NO_LAN","appVersion":"10.2.3.4"}""");
+        await ConnectionDiagnosticsPackage.ExportAsync(FileAt("result.zip"),_root,28950,new("10.2.3.4",42),new TextCollector(report));
+        using var zip=ZipFile.OpenRead(FileAt("result.zip"));
+        var text=Contents(zip,"ConnectionReport.txt");
+        Assert.Contains("TCP 28080",text);Assert.Contains("last QR: 0",text);Assert.Contains("session: waiting",text);
+        var all=text+Contents(zip,"DiagnosticSummary.json")+Contents(zip,"logs/startup-error.log");
+        foreach(var marker in new[]{"private-","10.2.","255.255.","123456789012345","参数"})Assert.DoesNotContain(marker,all);
+        Assert.Contains("partial",all);
+    }
+    [Theory]
+    [InlineData("MomoCamera connection diagnostic report v6 private-data\nDesktop status: ready")]
+    [InlineData("MomoCamera connection diagnostic report v6\nprivate-data")]
+    [InlineData("MomoCamera connection diagnostic report v60\nDesktop status: ready")]
+    public async Task UnrecognizedReportDoesNotSuppressOtherChecks(string report)
+    {
+        File.WriteAllText(FileAt("scan-status.json"),"""{"lastScan":{"filesObserved":8}}""");
+        await ConnectionDiagnosticsPackage.ExportAsync(FileAt("result.zip"),_root,28950,new("1.0.47",42),new TextCollector(report));
+        using var zip=ZipFile.OpenRead(FileAt("result.zip"));
+        Assert.Null(zip.GetEntry("ConnectionReport.txt"));Assert.NotNull(zip.GetEntry("logs/scan-status.json"));
+        Assert.Contains("unavailable",Contents(zip,"DiagnosticSummary.json"));
+    }
+    [Fact] public async Task MetadataStatusOnlyExportsBoundedAggregateNumbersAndKnownReasons()
+    {
+        File.WriteAllText(FileAt("metadata-status.json"),"""
+          {"schemaVersion":1,"generatedAt":"2026-12-29T10:00:00Z","resolverEnabled":true,
+           "ordinaryPhotos":50000,"withNativeToken":450,"withCompleteEnvelope":420,"resolved":400,"pending":17,
+           "failed":33,"motionPhotos":37,"withCamera":-1,"withOutfit":2.5,"uid":"private-user",
+           "raw":{"token":"private-key"},"failureCategories":{"networkOrTimeout":8,"rateLimited":6,"other":9,
+           "http":"private-message","invalidResponse":99999999999,"private-type":999}}
+          """);
+        await ConnectionDiagnosticsPackage.ExportAsync(FileAt("result.zip"),_root,28950,new("1.0.47",42),new Collector("timeout"));
+        using var zip=ZipFile.OpenRead(FileAt("result.zip"));
+        var text=Contents(zip,"logs/metadata-status.json");
+        foreach(var key in new[]{"private-","withCamera","withOutfit","invalidResponse","uid","raw"})Assert.DoesNotContain(key,text);
+        using var doc=JsonDocument.Parse(text);
+        Assert.True(doc.RootElement.GetProperty("resolverEnabled").GetBoolean());
+        Assert.Equal(50000,doc.RootElement.GetProperty("ordinaryPhotos").GetInt32());
+        Assert.Equal(6,doc.RootElement.GetProperty("failureCategories").GetProperty("rateLimited").GetInt32());
+        Assert.Contains("timeout",Contents(zip,"DiagnosticSummary.json"));
+        Assert.Empty(ConnectionDiagnosticsPackage.SupportReport(_root,"1.0.47",42,false).Errors);
+        Assert.Throws<InvalidDataException>(()=>ConnectionDiagnosticsPackage.SanitizeLog("metadata-status.json","{\"schemaVersion\":2}"u8.ToArray()));
+    }
+    [Fact] public async Task LinkedDiagnosticDirectoryIsNotRead()
+    {
+        var real=Directory.CreateDirectory(FileAt("real")).FullName;
+        File.WriteAllText(Path.Combine(real,"metadata-status.json"),"""{"schemaVersion":1,"ordinaryPhotos":68}""");
+        Directory.CreateSymbolicLink(FileAt("logs"),real);
+        await ConnectionDiagnosticsPackage.ExportAsync(FileAt("result.zip"),FileAt("logs"),28950,new("1.0.47",42),new Collector("timeout"));
+        using var zip=ZipFile.OpenRead(FileAt("result.zip"));
+        Assert.Null(zip.GetEntry("logs/metadata-status.json"));Assert.Contains("unavailable",Contents(zip,"DiagnosticSummary.json"));
+    }
     [Fact] public void OnlineReportIncludesOnlyKnownCodesAndCounts()
     {
         File.WriteAllText(FileAt("startup-error.log"),"""{"code":"FILE_ACCESS","path":"private-source","stack":"private-message"}""");

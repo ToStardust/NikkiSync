@@ -4,6 +4,8 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("NikkiSync.WindowsShell.Tests")]
+
 namespace NikkiSync.WindowsShell.Services;
 
 public sealed record PayloadFile(string Path, long Length, string Sha256);
@@ -21,6 +23,30 @@ public enum PayloadPreparationStep
 public static class RuntimePayload
 {
     public const string ArchiveResource = "NikkiSync.Runtime.zip";
+    public static void CleanOldVersions(string active)
+    {
+        try
+        {
+            var manifest = ReadManifest(Assembly.GetExecutingAssembly());
+            CleanOldVersions(active, Path.Combine(UserDirectory, "portable-runtime"), manifest);
+        }
+        catch (Exception) { /* Cache maintenance must not interrupt startup. */ }
+    }
+
+    internal static void CleanOldVersions(string active, string cacheRoot, PayloadManifest manifest)
+    {
+        if (!ValidHash(manifest.ArchiveSha256) || manifest.Files.Length is < 1 or > 64) return;
+        new RuntimeCacheCleaner(cacheRoot, manifest).Clean(active);
+    }
+
+    private static PayloadManifest ReadManifest(Assembly assembly)
+    {
+        using var metadata = assembly.GetManifestResourceStream(ManifestResource)
+            ?? throw new InvalidDataException("缺少内置运行文件清单。");
+        return JsonSerializer.Deserialize<PayloadManifest>(metadata)
+            ?? throw new InvalidDataException("内置运行文件清单无效。");
+    }
+
     public const string ManifestResource = "NikkiSync.Runtime.json";
     public static string UserDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NikkiSync");
 
@@ -30,10 +56,7 @@ public static class RuntimePayload
         var assembly = Assembly.GetExecutingAssembly();
         using var archive = assembly.GetManifestResourceStream(ArchiveResource);
         if (archive is null) return AppContext.BaseDirectory; // Existing folder builds remain supported.
-        using var metadata = assembly.GetManifestResourceStream(ManifestResource)
-            ?? throw new InvalidDataException("缺少内置运行文件清单。");
-        var manifest = JsonSerializer.Deserialize<PayloadManifest>(metadata)
-            ?? throw new InvalidDataException("内置运行文件清单无效。");
+        var manifest = ReadManifest(assembly);
         return Deploy(archive, manifest.ArchiveSha256, cacheRoot ?? Path.Combine(UserDirectory, "portable-runtime"), manifest.Files, progress, step);
     }
 
@@ -60,7 +83,7 @@ public static class RuntimePayload
         var recovery = target + ".recovery";
         // Synchronize extraction across launches without holding a background polling timer.
         step?.Invoke(PayloadPreparationStep.AcquireCacheLock);
-        using var mutex = new Mutex(false, "Local\\NikkiSync-payload-" + archiveHash.ToUpperInvariant());
+        using var mutex = CacheLock(archiveHash);
         var acquired = false;
         try
         {
@@ -234,7 +257,9 @@ public static class RuntimePayload
             path.Split('/').Any(part => part is "" or "." or ".." || part.EndsWith('.') || part.EndsWith(' ')))
             throw new InvalidDataException("Unsafe payload path.");
     }
-    private static void RejectLink(string path)
+    internal static Mutex CacheLock(string hash) => new(false, "Local\\NikkiSync-payload-" + hash.ToUpperInvariant());
+
+    internal static void RejectLink(string path)
     {
         if ((System.IO.File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
             throw new InvalidDataException("运行文件目录不能是符号链接。");

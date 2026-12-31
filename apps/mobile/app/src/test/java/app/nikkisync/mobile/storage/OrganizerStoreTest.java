@@ -2,6 +2,7 @@ package app.nikkisync.mobile.storage;
 
 import android.content.Context;
 import app.nikkisync.mobile.model.Models.AssetSummary;
+import app.nikkisync.mobile.net.LibraryDelta;
 import org.json.*;
 import org.junit.*;
 import org.junit.runner.RunWith;
@@ -11,6 +12,88 @@ import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
 public class OrganizerStoreTest {
+    private AssetSummary row(String id,long revision){
+        return new AssetSummary(id,"photo","ready","2026","100",revision,1,1,false,true,"t","p","1","explicit");
+    }
+    @Test public void incrementalRowsAreAtomicScopedAndPreserveUntouchedSummariesAndPendingWork()throws Exception{
+        var a=row("a",1);var b=row("b",2);var c=row("c",3);
+        store.remember("left",List.of(a,b,c),3);store.remember("right",List.of(a),3);
+        store.enqueue("left",List.of(b));
+        var next=List.of(row("0",4),a,row("bb",5),row("c",6));
+        var patch=storagePatch(3,3,7,next,java.util.Set.of("b","c","0","bb"));
+        store.getWritableDatabase().execSQL("CREATE TRIGGER protect_a BEFORE DELETE ON library WHEN old.asset_id='a' BEGIN SELECT RAISE(ABORT,'unchanged row'); END");
+        assertTrue(store.applyPatch("left",patch));
+        assertFalse(store.applyPatch("left",patch));assertFalse(store.applyPatch("right",patch));
+        assertEquals(1,store.snapshot("right").items().size());assertEquals(1,store.entries("left").size());
+        store.close();store=new OrganizerStore(context);
+        assertEquals(7,store.snapshot("left").revision());
+        assertEquals(List.of("0","a","bb","c"),store.library("left").stream().map(AssetSummary::assetId).toList());
+        assertEquals(6,store.library("left").get(3).revision());
+        store.getWritableDatabase().execSQL("CREATE TRIGGER fail_patch BEFORE INSERT ON library WHEN new.asset_id='z' BEGIN SELECT RAISE(ABORT,'interrupted'); END");
+        var broken=storagePatch(7,4,9,List.of(a,row("z",9)),java.util.Set.of("0","bb","c","z"));
+        assertThrows(android.database.sqlite.SQLiteException.class,()->store.applyPatch("left",broken));
+        assertEquals(7,store.snapshot("left").revision());assertEquals(4,store.library("left").size());
+    }
+    @Test public void denseLegacyPositionsAndEmptySnapshotsRetainExactOrder()throws Exception{
+        var a=row("a",1);var b=row("b",2);
+        store.remember("old",List.of(a,b),2);
+        store.getWritableDatabase().execSQL("UPDATE library SET snapshot_position=rowid WHERE scope='old'");
+        assertTrue(store.applyPatch("old",storagePatch(2,2,3,List.of(a,row("ab",3),b),java.util.Set.of("ab"))));
+        assertEquals(List.of("a","ab","b"),store.library("old").stream().map(AssetSummary::assetId).toList());
+        assertTrue(store.applyPatch("old",storagePatch(3,3,6,List.of(),java.util.Set.of("a","ab","b"))));
+        assertTrue(store.snapshot("old").items().isEmpty());
+        assertTrue(store.applyPatch("old",storagePatch(6,0,7,List.of(row("x",7)),java.util.Set.of("x"))));
+        assertEquals("x",store.snapshot("old").items().get(0).assetId());
+    }
+    private LibraryDelta.Patch storagePatch(long base,int count,long revision,List<AssetSummary> rows,java.util.Set<String> touched){
+        var live=new java.util.HashMap<String,AssetSummary>();
+        for(var row:rows)if(touched.contains(row.assetId()))live.put(row.assetId(),row);
+        return new LibraryDelta.Patch(base,count,revision,rows,touched,live,List.of(),java.util.Set.of());
+    }
+    @Test public void fiveHundredResultsStayVisibleOnReopenAndHideOnlyTheirOldRevisionsAcrossFiftyThousandPhotos()throws Exception{
+        var photos=new java.util.ArrayList<AssetSummary>();
+        for(int i=0;i<50000;i++)photos.add(new AssetSummary("asset_"+i,"photo","ready",null,null,i,100,100,false,true,null,null,"2.9","inferred"));
+        store.enqueue("pc",photos.subList(0,500));JSONArray items=store.outgoing("pc"),results=new JSONArray();
+        for(int i=0;i<500;i++)results.put(new JSONObject().put("id",items.getJSONObject(i).getString("id"))
+            .put("state",i==0?"failed":"recycled").put("resultAcknowledged",true));
+        store.acknowledge("pc",results);store.close();store=new OrganizerStore(context);
+        assertEquals(500,store.recentEntries("pc").size());assertEquals(50,store.entries("pc").size());
+        var visibility=store.visibility("pc");
+        assertEquals(49501,photos.stream().filter(visibility::visible).count());
+        assertTrue(visibility.visible(new AssetSummary("asset_1","photo","ready",null,null,2,100,100,false,true,null,null,"2.9","inferred")));
+        assertTrue(store.visibility("other").visible(photos.get(1)));
+        store.enqueue("pc",List.of(photos.get(700)));
+        assertFalse(store.visibility("pc").visible(photos.get(700)));
+        String active=store.outgoing("pc").getJSONObject(0).getString("id");
+        store.cancel("pc",List.of(active));assertTrue(store.visibility("pc").visible(photos.get(700)));
+        assertTrue(store.visibility("pc").workPending());
+    }
+    @Test public void fullQueueDeduplicatesRepeatedSelectionsBeforeCapacityCheckAndSurvivesReopen()throws Exception{
+        var photos=new java.util.ArrayList<AssetSummary>();
+        for(int i=0;i<500;i++)photos.add(new AssetSummary("asset_"+i,"photo","ready",null,null,i,100,100,false,true,null,null,"2.9","inferred"));
+        store.enqueue("pc",List.of(photos.get(0),photos.get(0)));
+        assertEquals(1,store.entries("pc").size());
+        store.enqueue("pc",photos);store.enqueue("pc",photos);
+        store.close();store=new OrganizerStore(context);
+        JSONArray items=store.outgoing("pc");assertEquals(500,items.length());
+        String id=items.getJSONObject(0).getString("id");
+        store.cancel("pc",List.of(id));store.enqueue("pc",photos);
+        assertTrue(store.outgoing("pc").getJSONObject(0).getBoolean("cancel"));
+        assertEquals(0,store.outgoing("other").length());
+        assertThrows(IllegalStateException.class,()->store.enqueue("pc",List.of(photo)));
+    }
+    @Test public void lateChallengesCannotReopenCompletedWorkOrRearmAnAcknowledgedReceipt()throws Exception{
+        store.enqueue("pc",List.of(photo));String id=store.entries("pc").get(0).id();
+        var result=new JSONObject().put("id",id).put("state","failed").put("message","已回收 1/2").put("resultAcknowledged",false);
+        store.acknowledge("pc",new JSONArray().put(result));
+        store.acknowledge("pc",new JSONArray().put(new JSONObject().put("id",id).put("state","confirming").put("approval","late")));
+        assertTrue(store.outgoing("pc").getJSONObject(0).getBoolean("resultAck"));
+        store.acknowledge("pc",new JSONArray().put(result.put("resultAcknowledged",true)));
+        store.acknowledge("pc",new JSONArray().put(result.put("resultAcknowledged",false)));
+        store.acknowledge("pc",new JSONArray().put(new JSONObject().put("id",id).put("state","recycled")));
+        assertEquals(0,store.outgoing("pc").length());assertEquals("failed",store.entries("pc").get(0).state());
+        assertEquals("已回收 1/2",store.entries("pc").get(0).message());
+    }
     @Test public void reconciliationReadsIdsAndOnlyRequestedSavedSummaries()throws Exception{
         java.util.List<AssetSummary> items=new java.util.ArrayList<>();for(int i=0;i<601;i++)items.add(FavoritePhotoStore.decode(FavoritePhotoStore.encode(photo).put("assetId","scope_"+i)));
         store.remember("many",items,22);assertEquals(601,store.libraryIds("many").size());
@@ -19,6 +102,16 @@ public class OrganizerStoreTest {
     @Test public void upgradeKeepsOfflineRowsButDoesNotTrustPreDescriptorSnapshot()throws Exception{
         store.remember("old-format",List.of(photo),21);store.getWritableDatabase().execSQL("UPDATE library_snapshots SET snapshot_format=0 WHERE scope='old-format'");
         assertNull(store.snapshot("old-format"));assertEquals(1,store.library("old-format").size());
+        assertFalse(store.advanceSnapshotRevision("old-format",21,22));
+    }
+    @Test public void hiddenChangesAdvanceOnlyTheExpectedSnapshotWithoutReplacingRows()throws Exception{
+        store.remember("left",List.of(photo),21);store.remember("right",List.of(photo),21);
+        assertTrue(store.advanceSnapshotRevision("left",21,26));
+        assertFalse(store.advanceSnapshotRevision("left",21,28));
+        assertFalse(store.advanceSnapshotRevision("left",26,20));
+        assertFalse(store.advanceSnapshotRevision("missing",21,26));
+        assertEquals(26,store.snapshot("left").revision());assertEquals(21,store.snapshot("right").revision());
+        assertEquals(photo.assetId(),store.snapshot("left").items().get(0).assetId());
     }
     @Test public void failedSnapshotReplacementRollsBackItsRevisionAlongsideTheSummaries()throws Exception{
         store.remember("atomic",List.of(photo),21);assertThrows(android.database.sqlite.SQLiteConstraintException.class,()->store.remember("atomic",List.of(photo,photo),22));

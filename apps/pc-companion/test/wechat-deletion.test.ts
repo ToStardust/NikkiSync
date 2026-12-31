@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtemp,writeFile,readFile,rm,realpath} from 'node:fs/promises'
+import {mkdtemp,writeFile,readFile,rm,realpath,rename} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {createHash} from 'node:crypto'
@@ -16,7 +16,7 @@ async function fixture(){
  const assetId='asset_'+ 'a'.repeat(32),revision=assets.create({assetId,assetType:'photo',assetState:'ready',discoveredAt:'2026-11-02T00:00:00Z'})
  resources.create({resourceId:'resource_fixture',assetId,role:'source_primary',fileName:'generated.png',sourcePath:file,pathKey:file.toLowerCase(),mimeType:'image/png',fileExt:'.png',sizeBytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')})
  let recycled=0
- const queue=new DeletionQueue(db,()=>[root],async()=>{},async()=>{recycled++})
+ const queue=new DeletionQueue(db,()=>[root],async()=>{},async plan=>{assert.equal(plan.path,file);await rename(file,file+'.recycled');recycled++})
  const photoId='b'.repeat(32),base={deletionTarget:(id:string)=>{if(id!==photoId)throw Error('scope');return {assetId,revision}}} as unknown as GallerySource
  const source=withWeChatDeletion(base,queue);source.deletionConnected!()
  const call=(action:string,input:Record<string,unknown>)=>source.deletion!(action,input) as Promise<{items:Array<{id:string;photoId:string;state:string;approval?:string;count:number}>}>
@@ -31,6 +31,7 @@ test('mini online deletion requires PC confirmation and a fresh phone echo; wire
   const challenge=await f.call('sync',{cancel:[],approvals:[]});assert.ok(challenge.items[0]!.approval)
   await f.call('sync',{cancel:[],approvals:[{id:first.items[0]!.id,approval:challenge.items[0]!.approval}]});await f.queue.idle()
   assert.equal(f.recycled(),1);assert.equal((await f.call('sync',{cancel:[],approvals:[]})).items[0]!.state,'recycled')
+  assert.equal(await readFile(f.file+'.recycled','utf8'),'generated deletion fixture only')
  }finally{await f.close()}
 })
 test('cancellation wins over PC challenge in the same message and does not execute',async()=>{

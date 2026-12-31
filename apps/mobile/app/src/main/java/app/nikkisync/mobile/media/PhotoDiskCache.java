@@ -125,7 +125,8 @@ public final class PhotoDiskCache {
         }
         boolean store(String name,File source,int edge,int quality,boolean evict,java.util.function.BooleanSupplier current)throws IOException{
             // Decode/encode off the bucket lock so UI disk hits are not queued behind background compression.
-            if(!directory.isDirectory()&&!directory.mkdirs())throw new IOException("Cannot create photo cache");
+            // Concurrent first writes can both see an absent directory. The loser still has a usable bucket.
+            if(!directory.isDirectory()&&!directory.mkdirs()&&!directory.isDirectory())throw new IOException("Cannot create photo cache");
             File target=new File(directory,name);if(target.isFile())return true;
             Bitmap bitmap=decode(source,edge);if(bitmap==null)throw new IOException("Cannot decode photo cache source");
             File temp=File.createTempFile("photo-",".part",directory);

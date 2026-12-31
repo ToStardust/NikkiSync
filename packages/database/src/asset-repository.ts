@@ -149,9 +149,14 @@ export class AssetRepository {
       }
 
       const event = existing ? 'asset.updated' : 'asset.created'
+      // Journal-local evidence only. Never copy previous UIDs or paths to the feed.
+      const scopeChange = !existing ? undefined
+        : String(existing.uid ?? '') !== String(input.uid ?? '') ? 'uid'
+        : input.resources.some(r => resourceById.get(r.resourceId)?.path_key !== r.pathKey) ? 'path' : 'none'
       const revision = this.journal.record(event, input.assetId, {
         resourceCount: input.resources.length,
-        assetType: input.assetType
+        assetType: input.assetType,
+        scopeChange
       }, now)
       if (!existing) {
         this.database.connection.prepare(`

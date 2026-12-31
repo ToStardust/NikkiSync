@@ -166,16 +166,49 @@ public class NetworkConflictRepairTests
         }
     }
     [Theory]
-    [InlineData("Public\r\n",4)] [InlineData("Private\nPrivate\n",2)]
-    [InlineData("DomainAuthenticated",0)] [InlineData("Public\nDomainAuthenticated",0)]
-    [InlineData("Public\nPrivate",0)] [InlineData("",0)] [InlineData("Public\nUnknown",0)]
-    public void NetworkProfileFallbackFailsClosedOnAmbiguousOrManagedNetworks(string output,int expected)
-        =>Assert.Equal(expected,WindowsNetworkConflict.ParseInterfaceCategories(output));
-    [Fact] public void ActualWindowsFallbackMatchesSelectedInterfaceWhenRequested()
+    [InlineData(new int[] { 0 }, 4)]
+    [InlineData(new int[] { 1, 1 }, 2)]
+    [InlineData(new int[] { 2 }, 1)]
+    [InlineData(new int[] { 0, 2 }, 0)]
+    [InlineData(new int[] { 0, 1 }, 0)]
+    [InlineData(new int[] { }, 0)]
+    [InlineData(new int[] { 0, 99 }, 0)]
+    [InlineData(new int[] { -1 }, 0)]
+    public void OnlyUnambiguousPublicAndPrivateNlmCategoriesCanBeRepaired(int[] categories, int expected)
+    {
+        var adapter = Guid.NewGuid();
+        Guid? queried = null;
+        var profile = WindowsNetworkConflict.ProfileForAdapters([adapter.ToString("B")], id =>
+        {
+            queried = id;
+            return categories;
+        });
+        Assert.Equal(adapter, queried);
+        Assert.Equal(expected, profile);
+        if (profile is 2 or 4) return;
+        var rules = new Rules(Block());
+        Assert.Throws<InvalidDataException>(() => NetworkConflictRepair.Repair(rules, new Journal(), Plan, profile));
+        Assert.Equal(0, rules.Writes);
+    }
+    [Fact] public void MissingInvalidOrMultipleAddressOwnersNeverQueryAnUnrelatedNetwork()
+    {
+        var calls = 0;
+        foreach (var owners in new string[][] { [], ["invalid"], [Guid.NewGuid().ToString(), Guid.NewGuid().ToString()] })
+            Assert.Equal(0, WindowsNetworkConflict.ProfileForAdapters(owners, _ => { calls++; return [0]; }));
+        Assert.Equal(0, calls);
+        Assert.Equal(0, WindowsNetworkConflict.ProfileForAdapters([Guid.NewGuid().ToString()], _ => throw new COMException()));
+    }
+    [Fact] public void ActualWindowsLookupMatchesSelectedInterfaceWhenRequested()
     {
         if(Environment.GetEnvironmentVariable("MOMO_NETWORK_PROFILE_INDEX") is not {Length:>0} index)return;
-        var method=typeof(WindowsNetworkConflict).GetMethod("ProfileFromWindows",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!;
-        Assert.Equal(int.Parse(Environment.GetEnvironmentVariable("MOMO_NETWORK_PROFILE_EXPECTED")!),method.Invoke(null,new object[]{int.Parse(index)}));
+        var expected = int.Parse(Environment.GetEnvironmentVariable("MOMO_NETWORK_PROFILE_EXPECTED")!);
+        var nic = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+            .Single(n => n.Supports(System.Net.NetworkInformation.NetworkInterfaceComponent.IPv4)
+                && n.GetIPProperties().GetIPv4Properties().Index == int.Parse(index));
+        var ips = nic.GetIPProperties().UnicastAddresses.Select(ip => ip.Address)
+            .Where(ip => ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && !System.Net.IPAddress.IsLoopback(ip)).ToArray();
+        Assert.NotEmpty(ips);
+        Assert.All(ips, ip => Assert.Equal(expected, WindowsNetworkConflict.ProfileForHost(ip.ToString())));
     }
     [Fact] public void OptInRealConflictRuleRoundTripOnlyChangesItsOwnFixtureAndEncryptedJournal()
     {

@@ -291,9 +291,14 @@ async function main(): Promise<void> {
       metadataDiagnosticRevision=undefined;writeMetadataStatus()
     }},
     legalDocuments:Object.fromEntries([['privacy','PRIVACY_POLICY.md'],['terms','USER_AGREEMENT.md'],['permissions','PERMISSIONS_DATA.md'],['services','SDK_SERVICES.md']].map(([name,file])=>[name,readFileSync(process.versions.bun?path.join(path.dirname(process.execPath),'legal',file!):path.join(import.meta.dirname,'..','..','..','..','docs','store-submission',file!),'utf8')])),
-    getStatus: () => status.getStatus({ host: currentPairingHost(), port: started.server.port,
-      ...(miniProgramPort === undefined ? {} : { miniProgramPort }),
-      ...(sharedLan ? { miniProgramTcpConnections: sharedLan.miniProgramTcpConnections } : {}) }),
+    getStatus: () => {
+      // The local dashboard survives a Wi-Fi handoff. Pairing still requires a real address.
+      const host=selectLanIpv4() ?? ''
+      return status.getStatus({ host, port: started.server.port,
+        ...(miniProgramPort === undefined ? {} : { miniProgramPort }),
+        ...(wechat ? { miniProgramState: wechat.status().state, miniProgramAddressMatch: wechat.matchesCurrentAddress(host) } : {}),
+        ...(sharedLan ? { miniProgramTcpConnections: sharedLan.miniProgramTcpConnections } : {}) })
+    },
     createPairingUri: () => runtime.createPairingUri(currentPairingHost(), undefined, listLanIpv4()),
     qrSvg,
     brandImage: readFileSync(process.versions.bun

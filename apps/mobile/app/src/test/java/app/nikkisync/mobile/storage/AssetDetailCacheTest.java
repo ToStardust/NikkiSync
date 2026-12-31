@@ -2,6 +2,7 @@ package app.nikkisync.mobile.storage;
 
 import android.content.Context;
 import app.nikkisync.mobile.net.CachedAssetDetails;
+import app.nikkisync.mobile.protocol.JsonCodec;
 import org.junit.*;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -40,6 +41,24 @@ public class AssetDetailCacheTest {
     @Test public void otherPcOrChangedTlsCannotReadOldDetails() throws Exception {
         store.put("pc:tls","a",7,response("a",7,50));
         assertNull(store.get("other:tls","a"));assertNull(store.get("pc:new-tls","a"));
+    }
+    @Test public void v1EmptyDeltasKeepDetailsAndDeletesAndResetsStayInThePairedNamespace() throws Exception {
+        var details=new CachedAssetDetails(store,"pc",id->response(id,1,35));
+        details.get("a");details.get("b");
+        store.put("other","a",1,response("a",1,50));
+        long bytes=store.sizeBytes();
+        details.apply(JsonCodec.changes("""
+            {"changes":[],"libraryRevision":1001,"fullResyncRequired":false}
+            """));
+        assertEquals(bytes,store.sizeBytes());assertEquals(0,store.generation("pc"));
+        details.apply(JsonCodec.changes("""
+            {"changes":[{"type":"asset.deleted","revision":1002,"assetId":"a","occurredAt":"2026"}],"libraryRevision":1002}
+            """));
+        assertNull(details.peek("a"));assertNotNull(details.peek("b"));assertEquals(0,store.generation("pc"));
+        details.apply(JsonCodec.changes("""
+            {"changes":[],"libraryRevision":1003,"fullResyncRequired":true}
+            """));
+        assertNull(details.peek("b"));assertEquals(1,store.generation("pc"));assertNotNull(store.get("other","a"));
     }
     @Test public void simultaneousConsumersShareOneFetch() throws Exception {
         AtomicInteger requests=new AtomicInteger();var gate=new CountDownLatch(1);

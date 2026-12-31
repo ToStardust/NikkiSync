@@ -21,8 +21,8 @@ android {
         applicationId = "app.nikkisync.mobile"
         minSdk = 30
         targetSdk = 35
-        versionCode = 79
-        versionName = "1.0.47"
+        versionCode = 80
+        versionName = "1.0.48"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86") }
         externalNativeBuild { cmake { targets += "momo_jpeg" } }
         buildConfigField("boolean", "STORE_SUBMISSION", storeSubmission)

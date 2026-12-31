@@ -25,6 +25,10 @@ export class AuthService {
   }
 
   verifyRequest(req: IncomingMessage, body: Uint8Array = Buffer.alloc(0)): string | undefined {
+    return this.verifyDevice(req, body)?.deviceId
+  }
+
+  verifyDevice(req: IncomingMessage, body: Uint8Array = Buffer.alloc(0)) {
     const deviceId = header(req, 'x-nikkisync-device-id')
     const timestamp = header(req, 'x-nikkisync-timestamp')
     const nonce = header(req, 'x-nikkisync-nonce')
@@ -57,7 +61,13 @@ export class AuthService {
       // until its own timestamp plus that window, not merely now + window.
       this.nonces.set(nonceKey, Math.max(now, ts) + this.clockSkewMs + 1)
       this.pairing.touchDevice(deviceId)
-      return deviceId
+      // An asynchronous response can outlive this pairing. Never verify the same nonce twice.
+      const stillPaired = () => {
+        const current = this.pairing.getDevice(deviceId)
+        return !!current && !current.revoked_at && current.public_key === device.public_key &&
+          current.credential_hash === device.credential_hash
+      }
+      return { deviceId, stillPaired }
     } catch {
       return undefined
     }

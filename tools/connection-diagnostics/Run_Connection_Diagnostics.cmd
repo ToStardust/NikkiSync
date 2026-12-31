@@ -10,7 +10,7 @@ if not exist "%~dp0Collect-ConnectionInfo.ps1" goto missing_collector
 set "MOMO_DIAGNOSTICS_EXIT=%ERRORLEVEL%"
 if not "%MOMO_DIAGNOSTICS_EXIT%"=="0" goto collector_failed
 echo.
-echo Send the ConnectionReport .txt file from this folder to the developer.
+echo Review the ConnectionReport .txt file before sharing. Never send the QR code or IP addresses.
 goto finished
 :missing_collector
 set "MOMO_DIAGNOSTICS_EXIT=1"
@@ -20,7 +20,7 @@ goto finished
 :collector_failed
 echo.
 echo ERROR: The collector could not finish. The error is shown above.
-echo Keep this window open and send a screenshot to the developer.
+echo Do not share a screenshot or raw error. Report the failed step only.
 :finished
 echo.
 echo Press any key to close this window.

@@ -19,7 +19,7 @@ public static class DesktopRelease
     public const string ReleasesUrl = "https://github.com/ToStardust/NikkiSync/releases";
     public const string DownloadsUrl = "https://pan.baidu.com/s/5bb_o2A8iJ2MR4f_hRBlPCw";
     public const string QuarkDownloadsUrl = "https://pan.quark.cn/s/3d5a764a196c";
-    public const string AndroidDirectUrl = "https://cnb.cool/nikkisync/icon-packs/-/releases/download/android-update-test/MomoCamera-Android-1.0.39.apk";
+    public const string AndroidDirectUrl = "https://github.com/ToStardust/NikkiSync/releases/download/v1.0.48-public-beta.1/MomoCamera-Android-1.0.48.apk";
     public static string Version => typeof(DesktopRelease).Assembly.GetName().Version?.ToString(3) ?? "1.0.1";
     public static long Build => long.Parse(typeof(DesktopRelease).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().Single(a => a.Key == "DesktopBuild").Value!);
     public static string UpdateRoot => Path.Combine(RuntimePayload.UserDirectory, "updates");

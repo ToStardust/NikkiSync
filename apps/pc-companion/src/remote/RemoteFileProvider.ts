@@ -17,6 +17,31 @@ export interface LocalRemotePhotoResource extends RemotePhotoResource {
   sha256: string
 }
 
+function eligiblePhoto(row: Record<string, unknown>): boolean {
+  return row.stable_state === 'stable'
+    && (row.role === 'source_primary' || row.role === 'source_high_quality')
+    && (row.mime_type === 'image/jpeg' || row.mime_type === 'image/png')
+}
+
+/** Local index readers share the picker policy. Only describePhoto is used on the wire. */
+export function selectPhotoRows(rows: Record<string, unknown>[]) {
+  const eligible = rows.filter(eligiblePhoto)
+  return {
+    preferred: eligible.find(row => row.role === 'source_high_quality') ?? eligible[0],
+    preview: eligible[0]
+  }
+}
+
+function describePhoto(row: Record<string, unknown>): RemotePhotoResource {
+  return {
+    resourceId: String(row.resource_id),
+    assetId: String(row.asset_id),
+    fileName: String(row.file_name),
+    mimeType: String(row.mime_type),
+    sizeBytes: Number(row.size_bytes)
+  }
+}
+
 export class RemoteFileProvider {
   private readonly resources: ResourceRepository
   private readonly reads: SyncReadRepository
@@ -28,18 +53,12 @@ export class RemoteFileProvider {
 
   getPhoto(resourceId: string): LocalRemotePhotoResource | undefined {
     const row = this.resources.getById(resourceId)
-    if (!row || row.stable_state !== 'stable') return undefined
-    if (row.role !== 'source_primary' && row.role !== 'source_high_quality') return undefined
-    if (row.mime_type !== 'image/jpeg' && row.mime_type !== 'image/png') return undefined
+    if (!row || !eligiblePhoto(row)) return undefined
     const assetId = String(row.asset_id)
     const asset = this.reads.getAsset(assetId)
     if (!asset || asset.asset_type !== 'photo' || asset.asset_state !== 'ready') return undefined
     return {
-      resourceId: String(row.resource_id),
-      assetId,
-      fileName: String(row.file_name),
-      mimeType: String(row.mime_type),
-      sizeBytes: Number(row.size_bytes),
+      ...describePhoto(row),
       sourcePath: String(row.source_path),
       sha256: String(row.sha256)
     }
@@ -56,14 +75,12 @@ export class RemoteFileProvider {
     }
     const rows = this.reads.listAssets({ limit: 61, assetType: 'photo', ...(after ? { cursorTime: after.t, cursorAssetId: after.id } : {}) })
     const page = rows.slice(0, 60)
+    const grouped = this.reads.listResourcesForAssets(page.map(asset => String(asset.asset_id)))
     const items = page.flatMap((asset) => {
-      const resources = this.reads.listResources(String(asset.asset_id))
-        .map((row) => this.getPhoto(String(row.resource_id)))
-        .filter((resource): resource is LocalRemotePhotoResource => Boolean(resource))
-      const preferred = resources.find((resource) => this.resources.getById(resource.resourceId)?.role === 'source_high_quality') ?? resources[0]
-      if (!preferred) return []
-      const { sourcePath: _sourcePath, sha256: _sha256, ...photo } = preferred
-      return [{ ...photo, capturedAt: String(asset.captured_at ?? asset.discovered_at), previewResourceId: resources[0]!.resourceId }]
+      if (asset.asset_type !== 'photo' || asset.asset_state !== 'ready') return []
+      const {preferred, preview} = selectPhotoRows(grouped.get(String(asset.asset_id)) ?? [])
+      if (!preferred || !preview) return []
+      return [{ ...describePhoto(preferred), capturedAt: String(asset.captured_at ?? asset.discovered_at), previewResourceId: String(preview.resource_id) }]
     })
     const last = page.at(-1)
     return { items, ...(rows.length > 60 && last ? {

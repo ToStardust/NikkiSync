@@ -20,7 +20,21 @@ $snapshot = @{
     Listeners=@('0.0.0.0:28080'); Checks=@(@{ Address='10.1.4.35'; Success=$true }); RawError='password=secret'; UserName='Private Person'
 }
 $report = Format-ConnectionReport $snapshot
-Assert-True ($report.Contains('10.1.4.35') -and $report.Contains('255.255.255.0')) 'IP and mask are useful evidence'
+Assert-True ($report.Contains('Advertised address on adapter: yes') -and $report.Contains('Local TCP checks: OK=1, failed=0')) 'Keep the advertised adapter match and probe outcome'
+$fakeVersions=Format-ConnectionReport @{System='10.1.4.35';Versions=@('1.0.47','10.1.4.35');Adapters=@()}
+Assert-True ($fakeVersions.Contains('1.0.47') -and -not $fakeVersions.Contains('10.1.4.35')) 'Do not copy IPv4-shaped strings through version fields'
+foreach ($private in @('10.1.4.35','255.255.255.0','10.1.4.1','0.0.0.0','IPv4:','Gateways:')) { Assert-True (-not $report.Contains($private)) "Address leaked: $private" }
+Assert-True ((ConvertTo-SafeStatus '{"service":"ready","host":"10.1.4.35","port":28080,"miniProgramPort":28080,"miniProgramState":"waiting"}').MiniProgramState -eq 'waiting') 'Keep a known session state'
+Assert-True ($null -eq (ConvertTo-SafeStatus '{"service":"ready","host":"10.1.4.35","port":28080,"miniProgramState":"private-secret"}').MiniProgramState) 'Do not pass through unknown session states'
+Assert-True ($null -eq $valid.MiniProgramState) 'Older services do not report a session state'
+$lost=ConvertTo-SafeStatus '{"service":"ready","host":"","port":28080,"lanAvailable":false,"miniProgramPort":28080}'
+Assert-True ((Format-ConnectionReport @{Status=$lost;Adapters=@()}).Contains('LAN address: unavailable')) 'Service can be running while Wi-Fi is reconnecting'
+$switched=ConvertTo-SafeStatus '{"service":"ready","host":"10.1.4.35","port":28080,"miniProgramPort":28080,"miniProgramAddressMatch":false}'
+Assert-True ((Format-ConnectionReport @{Status=$switched;Adapters=@()}).Contains('Current address in Mini Program QR: no')) 'Keep only the QR address comparison'
+$old=ConvertTo-SafeStatus '{"service":"ready","host":"10.1.4.35","port":28080,"miniProgramPort":28080,"miniProgramAddressMatch":"private"}'
+Assert-True (-not (Format-ConnectionReport @{Status=$old;Adapters=@()}).Contains('Current address in Mini Program QR:')) 'A missing or malformed comparison remains unknown'
+Assert-True ((Format-WeChatListenerReport @{State='SharedPort';Port=28080;TcpConnections=0}) -join ' ' -match 'last QR: 0') 'Confirmed zero routes is useful'
+Assert-True ((Format-WeChatListenerReport @{State='SharedPort';Port=28080}) -join ' ' -notmatch 'last QR: 0') 'Missing counter is not zero'
 foreach ($private in @('never-export','Private Person','secret-network','password=secret')) { Assert-True (-not $report.Contains($private)) "Private field leaked: $private" }
 Assert-True (Test-TcpPortSpec '28000-28100,443' 28080) 'Recognize a TCP port range'
 Assert-True (-not (Test-TcpPortSpec '443,8080' 28080)) 'Exclude unrelated TCP ports'
@@ -61,7 +75,7 @@ $snapshot.WeChat = @{State=$mini.State;Ports=@(@{Port=54022;Addresses=@('10.1.4.
     Available=$true;OwnerKnown=$true;Profiles=@(@{Kind='Private';Enabled=$true;BlockAll=$false;DefaultInbound='Block';RulesAvailable=$true;Counts=$miniCounts});ProgramPaths=@($program)
 }})}
 $miniReport = Format-ConnectionReport $snapshot
-Assert-True ($miniReport.Contains('Candidate listener: 10.1.4.35:54022') -and $miniReport.Contains('default-inbound=Block; app allow=0; app block=0')) 'Show Mini Program port and its own rule counts'
+Assert-True ($miniReport.Contains('Candidate listener: TCP 54022') -and $miniReport.Contains('default-inbound=Block; app allow=0; app block=0') -and -not $miniReport.Contains('10.1.4.35')) 'Show only the Mini Program port and its own rule counts'
 Assert-True (-not $miniReport.Contains($program)) 'Do not export the listener program path'
 $snapshot.Firewall = @{ Available=$true; OwnerKnown=$true; Profiles=@(@{Kind='Public';Enabled=$true;BlockAll=$false;DefaultInbound='Block';RulesAvailable=$true;Counts=$publicCounts;ApplicationName=$program;Name='secret-network'}) }
 $report = Format-ConnectionReport $snapshot
@@ -135,7 +149,7 @@ $scopeCounts=Get-RelatedRuleCounts @($allProtocol,$grouped,$secured,$unreadable,
 Assert-True ($scopeCounts.ApplicationBlock -eq 5 -and $scopeCounts.ApplicationScopes.Count -eq 5) 'Retain all detected conflicts and explain each separately'
 $snapshot.Firewall=@{Available=$true;OwnerKnown=$true;ModifyState='OK';Profiles=@(@{Kind='Public';Enabled=$true;BlockAll=$false;DefaultInbound='Block';RulesAvailable=$true;Counts=$scopeCounts})}
 $report=Format-ConnectionReport $snapshot
-Assert-True ($report.Contains('diagnostic report v5') -and $report.Contains('Local rule modification policy: OK') -and $report.Contains('ProtocolNotTcp') -and $report.Contains('GroupedRule') -and $report.Contains('SecurityRestriction') -and $report.Contains('UnreadableRepairFields')) 'v5 exports actionable fixed skip categories'
+Assert-True ($report.Contains('diagnostic report v6') -and $report.Contains('Local rule modification policy: OK') -and $report.Contains('ProtocolNotTcp') -and $report.Contains('GroupedRule') -and $report.Contains('SecurityRestriction') -and $report.Contains('UnreadableRepairFields')) 'v6 exports actionable fixed skip categories'
 foreach ($private in @('private-rule-name','private-security-descriptor','private-getter-error','Private Person','secret-network',$program)) {Assert-True (-not $report.Contains($private)) 'Repair assessment must not leak rule identities or raw errors'}
 $snapshot.Firewall.ModifyState='private-policy-error'
 Assert-True ((Format-ConnectionReport $snapshot).Contains('Local rule modification policy: Unknown')) 'Policy state output is allowlisted'

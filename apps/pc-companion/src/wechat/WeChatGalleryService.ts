@@ -53,9 +53,14 @@ export class WeChatGalleryService {
   private closing: Promise<void> | undefined
   private timer: ReturnType<typeof setTimeout> | undefined
   private generation = 0
+  private advertisedHosts: readonly string[] = []
   private queue: Promise<unknown> = Promise.resolve()
   constructor(private readonly config: WeChatGalleryConfig) {}
   status(): WeChatGalleryStatus { return {...this.current} }
+  // Local checks compare against all addresses actually encoded, including alternate adapters.
+  matchesCurrentAddress(host:string): boolean | undefined {
+    return host && this.advertisedHosts.length ? this.advertisedHosts.includes(host) : undefined
+  }
   start(): Promise<WeChatGalleryStatus & {qrSvg:string}> {
     const generation=++this.generation
     const operation=this.queue.catch(()=>{}).then(()=>this.startSession(generation))
@@ -63,6 +68,7 @@ export class WeChatGalleryService {
     return operation
   }
   private async release(): Promise<void> {
+    this.advertisedHosts=[]
     clearTimeout(this.timer);this.timer=undefined
     const old=this.listener;this.listener=undefined
     if (old) this.closing = old.stop()
@@ -118,6 +124,7 @@ export class WeChatGalleryService {
         : await listen(payload,source,events,this.config.sharedLan)
       guard()
       const svg=await this.config.qrSvg(JSON.stringify(payload));payload.key='';guard()
+      this.advertisedHosts=hosts
       this.listener=listener;listener=undefined
       this.scheduleExpiry(generation,this.current.expiresAt??expiresAt)
       return {...this.status(),qrSvg:svg}

@@ -32,19 +32,54 @@ import java.util.function.Consumer;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
 
 import javax.net.ssl.HttpsURLConnection;
 
 public final class ImageLoader {
-    private record LibraryScope(String owner,Set<String> ids){}
+    private record LibraryScope(String owner,Set<String> ids,java.lang.ref.WeakReference<List<AssetSummary>> snapshot){}
     private volatile LibraryScope sharedLibrary;
     private boolean shared(app.nikkisync.mobile.model.Models.PairedServer server,AssetSummary asset){LibraryScope scope=sharedLibrary;return scope==null||!scope.owner().equals(server.serverId()+"\n"+server.tlsFingerprintSha256())||scope.ids().contains(asset.assetId());}
     public void reconcileLibraryIds(app.nikkisync.mobile.model.Models.PairedServer server,List<String> previous,List<AssetSummary> next){
-        Set<String> ids=new java.util.HashSet<>();for(AssetSummary asset:next)ids.add(asset.assetId());sharedLibrary=new LibraryScope(server.serverId()+"\n"+server.tlsFingerprintSha256(),Set.copyOf(ids));
+        reconcileLibraryIds(server,previous,next,false);
+    }
+    public void reconcileLibraryIds(app.nikkisync.mobile.model.Models.PairedServer server,List<String> previous,List<AssetSummary> next,boolean incremental){
+        Set<String> ids=new java.util.HashSet<>();for(AssetSummary asset:next)ids.add(asset.assetId());
+        sharedLibrary=new LibraryScope(server.serverId()+"\n"+server.tlsFingerprintSha256(),java.util.Collections.synchronizedSet(ids),new java.lang.ref.WeakReference<>(next));
         List<String> removed=previous.stream().filter(id->!ids.contains(id)).toList();if(removed.isEmpty())return;
-        pauseOfflineCaching();cache.evictAll();
+        removeCached(server,removed,incremental);
+    }
+    public void reconcilePatch(app.nikkisync.mobile.model.Models.PairedServer server,List<AssetSummary> base,
+                               app.nikkisync.mobile.net.LibraryDelta.Patch patch){
+        String owner=server.serverId()+"\n"+server.tlsFingerprintSha256();
+        LibraryScope known=sharedLibrary;
+        if(known==null||!known.owner().equals(owner)||known.snapshot().get()!=base){
+            // A cold reconnect does not have a membership index for this exact base.
+            reconcileLibraryIds(server,base.stream().map(AssetSummary::assetId).toList(),patch.items(),true);
+            return;
+        }
+        synchronized(known.ids()){
+            for(String id:patch.removed())known.ids().remove(id);
+            for(var row:patch.added())known.ids().add(row.assetId());
+            sharedLibrary=new LibraryScope(owner,known.ids(),new java.lang.ref.WeakReference<>(patch.items()));
+        }
+        if(!patch.removed().isEmpty())removeCached(server,List.copyOf(patch.removed()),true);
+    }
+    private void removeCached(app.nikkisync.mobile.model.Models.PairedServer server,List<String> removed,boolean incremental){
+        offlinePriority.forget(server,removed);
+        pauseOfflineCaching();evictRemoved(server,removed,incremental);
         for(String id:removed)photos.removeOrdinary(server,id);
-        cache.evictAll();
+        evictRemoved(server,removed,incremental);
+    }
+    private void evictRemoved(app.nikkisync.mobile.model.Models.PairedServer server,List<String> removed,boolean incremental){
+        if(!incremental){cache.evictAll();return;}
+        // A verified small deletion needs only the two pixel variants for the removed IDs.
+        var keys=cache.snapshot().keySet();
+        for(String id:removed){
+            String prefix=server.serverId()+"\n"+server.tlsFingerprintSha256()+"\n"+id+"\n";
+            String small="thumbnail:"+prefix,large="preview:"+prefix;
+            for(String key:keys)if(key.startsWith(small)||key.startsWith(large))cache.remove(key);
+        }
     }
     private volatile boolean networkAvailable=true;
     public void setNetworkAvailable(boolean available){networkAvailable=available;if(!available)pauseOfflineCaching();}
@@ -53,11 +88,36 @@ public final class ImageLoader {
     }
     public boolean hasCached(app.nikkisync.mobile.model.Models.PairedServer server,AssetSummary asset){try{String key=assetKey(server,asset);return photos.thumbnail(server,asset).isFile()||photos.preview(server,asset).isFile()||photos.pinned(server,asset).isFile()||diskFile(key).isFile()||pinnedFile(key).isFile();}catch(Exception error){return false;}}
     public List<AssetSummary> cachedAssets(app.nikkisync.mobile.model.Models.PairedServer server,List<AssetSummary> assets){
+        return cachedAssets(server,assets,()->true);
+    }
+    private List<AssetSummary> cachedAssets(app.nikkisync.mobile.model.Models.PairedServer server,List<AssetSummary> assets,BooleanSupplier current){
         Set<String> small=photos.thumbnailNames(),large=photos.previewNames(),pins=photos.pinnedNames(),legacy=PhotoDiskCache.names(diskDir,".img"),oldPins=PhotoDiskCache.names(new File(diskDir.getParentFile(),"organizer-thumbnails"),".img");
+        int modern=small.size()+large.size()+pins.size();
+        boolean hasLegacy=!legacy.isEmpty()||!oldPins.isEmpty();
+        if(modern==0&&!hasLegacy)return List.of();
+        // A prefix is only a negative filter. Always verify the resource and content key on a hit.
+        Set<String> prefixes=null;
+        if(modern>0&&modern<assets.size()/2){
+            prefixes=new java.util.HashSet<>();
+            for(var bucket:List.of(small,large,pins))for(String file:bucket)
+                if(file.length()>64&&file.charAt(64)=='-')prefixes.add(file.substring(0,64));
+        }
         List<AssetSummary> out=new ArrayList<>();for(AssetSummary asset:assets){
-            String smallName=PhotoCacheKey.fileName(server,asset,false);
-            if(small.contains(smallName)||pins.contains(smallName)||large.contains(PhotoCacheKey.fileName(server,asset,true))){out.add(asset);continue;}
-            String oldName=PhotoCacheKey.hash(assetKey(server,asset))+".img";if(legacy.contains(oldName)||oldPins.contains(oldName))out.add(asset);
+            if(!current.getAsBoolean())return List.of();
+            if(modern>0){
+                String prefix=PhotoCacheKey.assetPrefix(server,asset.assetId());
+                if(prefixes==null||prefixes.contains(prefix)){
+                    if(!small.isEmpty()||!pins.isEmpty()){
+                        String name=PhotoCacheKey.fileName(server,asset,false,prefix);
+                        if(small.contains(name)||pins.contains(name)){out.add(asset);continue;}
+                    }
+                    if(!large.isEmpty()&&large.contains(PhotoCacheKey.fileName(server,asset,true,prefix))){out.add(asset);continue;}
+                }
+            }
+            if(hasLegacy){
+                String oldName=PhotoCacheKey.hash(assetKey(server,asset))+".img";
+                if(legacy.contains(oldName)||oldPins.contains(oldName))out.add(asset);
+            }
         }return List.copyOf(out);
     }
     private File pinnedFile(String key)throws Exception{return diskFile(new File(diskDir.getParentFile(),"organizer-thumbnails"),key);}
@@ -72,7 +132,7 @@ public final class ImageLoader {
         pin.getParentFile().mkdirs();try(FileOutputStream out=new FileOutputStream(pin)){if(!bitmap.compress(Bitmap.CompressFormat.JPEG,85,out))throw new java.io.IOException("thumbnail");}finally{bitmap.recycle();}
     }
     public void loadOffline(app.nikkisync.mobile.model.Models.PairedServer server,AssetSummary asset,ImageView target){
-        if(asset.isVideo()){showVideoPlaceholder(asset,target);return;}
+        if(asset.isVideo()){cancelPhoto(target);showVideoPlaceholder(asset,target);return;}
         loadPhoto(null,server,asset,target,false,false);
     }
     /** Display previews only. Original and share-card exports retain their separate full-quality paths. */
@@ -89,7 +149,18 @@ public final class ImageLoader {
         if(display!=decoded)decoded.recycle();return display;
     }
     public static final long MAX_DISK_CACHE_BYTES = 512L * 1024L * 1024L;
-    private final ExecutorService executor = Executors.newFixedThreadPool(4);
+    private final ThreadPoolExecutor executor = (ThreadPoolExecutor)Executors.newFixedThreadPool(4);
+    // Reserve one transfer/decode slot for the open photo. Never queue grid workers on a preview semaphore.
+    private final ThreadPoolExecutor previewExecutor=(ThreadPoolExecutor)Executors.newFixedThreadPool(1);
+    private final PhotoRequests requests=new PhotoRequests();
+    private final OfflinePriority offlinePriority=new OfflinePriority();
+    public void visiblePhotos(app.nikkisync.mobile.model.Models.PairedServer server,List<AssetSummary> visible){
+        offlinePriority.viewport(server,visible);
+    }
+    public void viewedPhoto(app.nikkisync.mobile.model.Models.PairedServer server,AssetSummary photo){
+        offlinePriority.open(server,photo);
+    }
+    public void cancelPhoto(ImageView target){if(target!=null)requests.cancel(target);}
     private final Handler main = new Handler(Looper.getMainLooper());
     private final LruCache<String, Bitmap> cache;
     private final File diskDir;
@@ -98,12 +169,12 @@ public final class ImageLoader {
     @FunctionalInterface interface PhotoSource {HttpsURLConnection open(NikkiSyncClient client,AssetSummary asset,String resourceId)throws Exception;}
     private final PhotoSource photoSource;
     private final ExecutorService offlineExecutor=Executors.newSingleThreadExecutor();
-    private final java.util.concurrent.Semaphore previewDecode=new java.util.concurrent.Semaphore(1);
     private final AtomicLong warmGeneration=new AtomicLong();
     private volatile boolean closed;
     private volatile HttpsURLConnection warmConnection;
     private String warmSignature="";
-    private String signatureOwner="",signatureDigest="";
+    private String signatureOwner="";
+    private long signatureVersion;
     private List<AssetSummary> signatureAssets=List.of();
     private volatile long warmRetryAt;
     private volatile long warmScheduled;
@@ -138,18 +209,28 @@ public final class ImageLoader {
     }
 
     public void load(NikkiSyncClient client, AssetSummary asset, ImageView target) {
-        if(asset.isVideo()){showVideoPlaceholder(asset,target);return;}
+        if(asset.isVideo()){cancelPhoto(target);showVideoPlaceholder(asset,target);return;}
+        if(client==null)cancelPhoto(target);
         if(client!=null)loadPhoto(client,client.server(),asset,target,false,true);
         else{target.setTag(R.id.photo_source_asset_id,asset.assetId());target.setTag(R.id.photo_source_identity,"unpaired:"+asset.assetId());target.setTag("unpaired:"+asset.assetId());target.setImageDrawable(null);}
     }
+    /** Adjacent pages need swipe pixels, not two speculative full downloads. */
+    public void loadAdjacent(NikkiSyncClient client,AssetSummary asset,ImageView target){
+        if(client==null||asset.isVideo()){load(client,asset,target);return;}
+        if(cache.get("preview:"+PhotoCacheKey.preview(client.server(),asset))!=null
+                ||PhotoCacheKey.resource(asset,false)==null)loadPreview(client,asset,target);
+        else load(client,asset,target);
+    }
     public void loadPreview(NikkiSyncClient client,AssetSummary asset,ImageView target){
-        if(asset.isVideo()){showVideoPlaceholder(asset,target);return;}
+        if(asset.isVideo()){cancelPhoto(target);showVideoPlaceholder(asset,target);return;}
         if(client==null)return;
         if(asset.fullPreviewResourceId()!=null){loadPhoto(client,client.server(),asset,target,true,true);return;}
         loadPhoto(null,client.server(),asset,target,true,false);
         Object expected=target.getTag();
+        var binding=requests.current(target);
+        if(binding==null)return;
         executor.execute(()->{
-            BooleanSupplier active=()->!closed&&networkAvailable&&shared(client.server(),asset);
+            BooleanSupplier active=()->binding.active()&&!closed&&networkAvailable&&shared(client.server(),asset);
             AssetSummary upgraded;
             try{
                 upgraded=PhotoTransfer.withRetry(active,()->{},retry->
@@ -170,7 +251,7 @@ public final class ImageLoader {
         return new AssetSummary(asset.assetId(),asset.type(),asset.state(),asset.capturedAt(),asset.uid(),asset.revision(),asset.width(),asset.height(),asset.hasMotion(),asset.hasMetadata(),
             asset.thumbnailResourceId(),asset.previewResourceId(),asset.gameVersion(),asset.gameVersionSource(),asset.thumbnailSha256(),asset.previewSha256(),original.resourceId(),original.sha256(),asset.mediaFingerprint());
     }
-    public void loadOfflinePreview(app.nikkisync.mobile.model.Models.PairedServer server,AssetSummary asset,ImageView target){if(asset.isVideo()){showVideoPlaceholder(asset,target);return;}loadPhoto(null,server,asset,target,true,false);}
+    public void loadOfflinePreview(app.nikkisync.mobile.model.Models.PairedServer server,AssetSummary asset,ImageView target){if(asset.isVideo()){cancelPhoto(target);showVideoPlaceholder(asset,target);return;}loadPhoto(null,server,asset,target,true,false);}
     public static void showVideoPlaceholder(AssetSummary asset,ImageView target){
         target.setTag("video:"+asset.assetId());target.setTag(R.id.photo_source_asset_id,asset.assetId());target.setTag(R.id.photo_source_identity,"video:"+asset.assetId());
         target.setScaleType(ImageView.ScaleType.CENTER_INSIDE);target.setImageResource(android.R.drawable.ic_media_play);
@@ -185,50 +266,94 @@ public final class ImageLoader {
         executor.execute(()->{photos.trim(preferences.thumbnailBytes(),preferences.previewBytes());if(complete!=null&&!closed)main.post(complete);});
     }
     public synchronized void pauseOfflineCaching(){
-        warmGeneration.incrementAndGet();warmSignature="";warmRetries=0;warmRetryAt=0;warmScheduled=0;HttpsURLConnection connection=warmConnection;if(connection!=null)connection.disconnect();
+        warmGeneration.incrementAndGet();
+        requests.wake();
+        warmSignature="";warmRetries=0;warmRetryAt=0;warmScheduled=0;
+        HttpsURLConnection connection=warmConnection;
+        if(connection!=null)requests.disconnect(connection,()->warmConnection==connection);
         OfflineProgress old=offlineProgress;offlineProgress=new OfflineProgress(old.cached,old.total,false,old.full,old.failed);
     }
     public synchronized void retryOfflineCaching(){pauseOfflineCaching();}
-    public synchronized void warmThumbnails(NikkiSyncClient client,List<AssetSummary> assets,Consumer<OfflineProgress> listener){
-        if(closed||client==null)return;
-        // Independent recordings can be many gigabytes; never fetch them as images.
-        assets=assets.stream().filter(asset->!asset.isVideo()).toList();
-        String owner=client.server().serverId()+"\n"+client.server().tlsFingerprintSha256();
-        if(!owner.equals(signatureOwner)||!signatureAssets.equals(assets)){
-            // A large library must not allocate one giant concatenated UTF-8 key
-            // on every recovery tick. Summaries are immutable; retain a copy to
-            // detect even callers that mutate their list in place.
-            try{MessageDigest digest=MessageDigest.getInstance("SHA-256");digest.update(owner.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                for(AssetSummary asset:assets){digest.update((byte)0);digest.update(PhotoCacheKey.thumbnail(client.server(),asset).getBytes(java.nio.charset.StandardCharsets.UTF_8));}
-                signatureDigest=hex(digest.digest());signatureAssets=List.copyOf(assets);signatureOwner=owner;
-            }catch(java.security.NoSuchAlgorithmException impossible){throw new IllegalStateException(impossible);}
+    /** Built once per published library. Mutable callers still get an isolated copy. */
+    public static final class ThumbnailPlan {
+        private final List<AssetSummary> photos;
+        public ThumbnailPlan(List<AssetSummary> assets){
+            var rows=new ArrayList<AssetSummary>(assets.size());
+            for(var asset:assets)if(!asset.isVideo())rows.add(asset);
+            photos=java.util.Collections.unmodifiableList(rows);
         }
-        String signature=signatureDigest+":"+preferences.thumbnailMiB()+":"+preferences.automaticOffline();
+        public int size(){return photos.size();}
+    }
+    public void warmThumbnails(NikkiSyncClient client,List<AssetSummary> assets,Consumer<OfflineProgress> listener){
+        warmAlbum(client,new ThumbnailPlan(assets),listener);
+    }
+    private boolean sameThumbnails(NikkiSyncClient client,List<AssetSummary> assets){
+        if(signatureAssets==assets)return true;
+        if(signatureAssets.size()!=assets.size())return false;
+        for(int i=0;i<assets.size();i++){
+            var a=signatureAssets.get(i);var b=assets.get(i);
+            if(a==b)continue;
+            if(!a.assetId().equals(b.assetId()))return false;
+            if(a.revision()==b.revision()
+                    &&java.util.Objects.equals(a.thumbnailResourceId(),b.thumbnailResourceId())
+                    &&java.util.Objects.equals(a.previewResourceId(),b.previewResourceId())
+                    &&java.util.Objects.equals(a.thumbnailSha256(),b.thumbnailSha256())
+                    &&java.util.Objects.equals(a.previewSha256(),b.previewSha256()))continue;
+            if(!PhotoCacheKey.thumbnail(client.server(),a).equals(PhotoCacheKey.thumbnail(client.server(),b)))return false;
+        }
+        return true;
+    }
+    public synchronized void warmAlbum(NikkiSyncClient client,ThumbnailPlan plan,Consumer<OfflineProgress> listener){
+        if(closed||client==null)return;
+        List<AssetSummary> assets=plan.photos;
+        String owner=client.server().serverId()+"\n"+client.server().tlsFingerprintSha256();
+        if(!owner.equals(signatureOwner)||!sameThumbnails(client,assets))signatureVersion++;
+        signatureAssets=assets;signatureOwner=owner;
+        String signature=signatureVersion+":"+preferences.thumbnailMiB()+":"+preferences.automaticOffline();
         if(signature.equals(warmSignature)){
             if(warmScheduled==warmGeneration.get()||offlineProgress.running()||offlineProgress.full()||offlineProgress.failed()==0||warmRetries>=2||System.currentTimeMillis()<warmRetryAt)return;
             warmRetries++;
         }else warmRetries=0;
         warmSignature=signature;long ticket=warmGeneration.incrementAndGet();warmScheduled=ticket;
-        List<AssetSummary> snapshot=List.copyOf(assets);
+        requests.wake();
+        List<AssetSummary> snapshot=assets;
+        var pass=offlinePriority.pass(client.server(),snapshot);
         offlineExecutor.execute(()->{
             try{
-            Set<String> counted=new java.util.HashSet<>();for(AssetSummary asset:cachedAssets(client.server(),snapshot))counted.add(asset.assetId());
-            int count=counted.size(),failed=0;boolean full=false;
+            BooleanSupplier current=()->!closed&&ticket==warmGeneration.get();
+            if(!current.getAsBoolean())return;
             boolean enabled=preferences.automaticOffline()&&networkAvailable;
-            publishWarm(ticket,new OfflineProgress(count,snapshot.size(),enabled,false,0),listener);
-            if(!enabled)return;
+            Set<String> counted=new java.util.HashSet<>();
+            // With a settled viewport, serve a short burst before the first library-wide disk inventory.
+            int inventoryAfter=enabled&&pass.prioritized()?OfflinePriority.BURST:0;
+            int visited=0;boolean inventoried=false;
+            long started=System.nanoTime();
+            int count=0,failed=0;boolean full=false;
             long last=0;
-            for(AssetSummary asset:snapshot){
-                if(closed||ticket!=warmGeneration.get()||!networkAvailable)break;
+            while(pass.hasNext()||!inventoried){
+                if(!current.getAsBoolean())return;
+                if(!inventoried&&(visited>=inventoryAfter||!pass.hasNext()||System.nanoTime()-started>=500_000_000L)){
+                    inventoried=true;
+                    counted.clear();
+                    for(var item:cachedAssets(client.server(),snapshot,current))counted.add(item.assetId());
+                    if(!current.getAsBoolean())return;
+                    count=counted.size();
+                    publishWarm(ticket,new OfflineProgress(count,snapshot.size(),enabled&&pass.hasNext(),false,failed),listener);
+                    if(!enabled||!pass.hasNext())return;
+                }
+                try{if(!requests.awaitBackgroundTurn(current)||!networkAvailable)return;}
+                catch(InterruptedException stopped){Thread.currentThread().interrupt();return;}
+                AssetSummary asset=pass.next();visited++;
+                if(!shared(client.server(),asset))continue;
                 if(photos.thumbnail(client.server(),asset).isFile()||photos.pinned(client.server(),asset).isFile()){if(counted.add(asset.assetId()))count++;continue;}
                 try{
                     if(!photos.thumbnailRoom()){full=true;break;}
-                     if(!ensureThumbnail(client,client.server(),asset,false,ticket,true)){full=true;break;}
+                    if(!ensureThumbnail(client,client.server(),asset,false,ticket,true,null)){full=true;break;}
                     if(counted.add(asset.assetId()))count++;
                 }catch(Exception|OutOfMemoryError error){if(error instanceof OutOfMemoryError)cache.evictAll();if(ticket!=warmGeneration.get()||!networkAvailable)break;failed++;}
-                long now=System.currentTimeMillis();if(now-last>=500){last=now;publishWarm(ticket,new OfflineProgress(count,snapshot.size(),true,false,failed),listener);}
+                long now=System.currentTimeMillis();if(inventoried&&now-last>=500){last=now;publishWarm(ticket,new OfflineProgress(count,snapshot.size(),true,false,failed),listener);}
             }
-            if(!closed&&ticket==warmGeneration.get())count=cachedAssets(client.server(),snapshot).size();
+            if(current.getAsBoolean())count=cachedAssets(client.server(),snapshot,current).size();
             publishWarm(ticket,new OfflineProgress(count,snapshot.size(),false,full,failed),listener);
             }catch(OutOfMemoryError pressure){
                 cache.evictAll();OfflineProgress last=offlineProgress;
@@ -247,6 +372,9 @@ public final class ImageLoader {
         String thumbnailKey="thumbnail:"+PhotoCacheKey.thumbnail(server,asset);
         String key=preview?"preview:"+PhotoCacheKey.preview(server,asset):thumbnailKey;
         boolean same=identity.equals(target.getTag(R.id.photo_source_identity));boolean bound=key.equals(target.getTag())&&target.getDrawable()!=null;
+        var existing=requests.current(target);
+        if(key.equals(target.getTag())&&existing!=null&&existing.runningFor(client))return;
+        var binding=requests.bind(target,client);
         target.setTag(R.id.photo_source_asset_id,asset.assetId());target.setTag(R.id.photo_source_identity,identity);target.setTag(key);
         Bitmap memory=cache.get(key);if(memory!=null){target.setImageBitmap(memory);return;}
         if(bound&&!preview)return;
@@ -255,29 +383,30 @@ public final class ImageLoader {
             Bitmap thumbnail=cache.get(thumbnailKey);
             if(thumbnail!=null)target.setImageBitmap(thumbnail);
         }
-        executor.execute(()->{
-            boolean acquired=false;
+        requests.submit(binding,preview?previewExecutor:executor,preview,()->{
             try{
+                if(!binding.active()||closed)return;
                 if(allowNetwork&&!shared(server,asset))return;
                 if(!shared(server,asset)){
                     Bitmap pin=photos.pinned(server,asset).isFile()?photos.readThumbnail(server,asset):null;
                     if(pin==null){File old=pinnedFile(assetKey(server,asset));if(old.isFile())pin=decodeDisplayFile(old);}
-                    if(pin!=null)show(target,key,pin);return;
+                    if(pin!=null)show(target,key,pin,binding::active);return;
                 }
-                if(preview){previewDecode.acquire();acquired=true;}
-                synchronized(downloadLocks[(PhotoCacheKey.thumbnail(server,asset).hashCode()&0x7fffffff)%downloadLocks.length]){
-                    Bitmap bitmap=cache.get(key);if(bitmap!=null){show(target,key,bitmap);return;}
+                BooleanSupplier active=()->binding.active()&&!closed&&shared(server,asset);
+                try(var slot=requests.retain(thumbnailKey)){synchronized(slot){
+                    if(!active.getAsBoolean())return;
+                    Bitmap bitmap=cache.get(key);if(bitmap!=null){show(target,key,bitmap,active);return;}
                     bitmap=preview?photos.readPreview(server,asset):photos.readThumbnail(server,asset);
                     if(bitmap==null){
                         ensureLocalThumbnail(server,asset,true);
                         if(preview){
                             Bitmap small=cache.get(thumbnailKey);
                             if(small==null)small=photos.readThumbnail(server,asset);
-                            if(small!=null&&!bound)show(target,key,small);
+                            if(small!=null&&!bound)show(target,key,small,active);
                             bitmap=photos.readPreview(server,asset);
                             if(bitmap==null&&allowNetwork&&networkAvailable&&client!=null){
                                 try {
-                                    File temp=downloadPhoto(client,asset,true,0);
+                                    File temp=downloadPhoto(client,asset,true,0,binding);
                                     try {
                                         if(!shared(server,asset))return;
                                         photos.storePreview(server,asset,temp,()->shared(server,asset));
@@ -288,49 +417,57 @@ public final class ImageLoader {
                                     }finally{temp.delete();}
                                 }catch(IOException unavailable){
                                     if(!bound&&small==null&&!java.util.Objects.equals(PhotoCacheKey.resource(asset,false),PhotoCacheKey.resource(asset,true))
-                                            &&networkAvailable&&!closed&&shared(server,asset)&&ensureThumbnail(client,server,asset,true,0,false)){
+                                            &&networkAvailable&&active.getAsBoolean()&&ensureThumbnail(client,server,asset,true,0,false,binding)){
                                         Bitmap fallback=photos.readThumbnail(server,asset);
-                                        if(fallback!=null&&shared(server,asset))show(target,key,fallback);
+                                        if(fallback!=null)show(target,key,fallback,active);
                                     }
                                     return;
                                 }
                             }
                         }else{
                             bitmap=photos.readThumbnail(server,asset);
-                            if(bitmap==null&&allowNetwork&&networkAvailable&&client!=null){ensureThumbnail(client,server,asset,true,0,true);bitmap=photos.readThumbnail(server,asset);}
+                            if(bitmap==null&&allowNetwork&&networkAvailable&&client!=null&&active.getAsBoolean()){ensureThumbnail(client,server,asset,true,0,true,binding);bitmap=photos.readThumbnail(server,asset);}
                         }
                     }
-                    if(bitmap!=null){if(!shared(server,asset))return;cache.put(key,bitmap);show(target,key,bitmap);}
-                }
+                    if(bitmap!=null){if(!active.getAsBoolean())return;cache.put(key,bitmap);show(target,key,bitmap,active);}
+                }}
             }catch(OutOfMemoryError pressure){cache.evictAll();}
             catch(Exception ignored){/* The cached small still stays visible if a preview cannot be reached. */}
-            finally{if(acquired)previewDecode.release();}
         });
     }
-    private void show(ImageView target,String key,Bitmap bitmap){main.post(()->{if(!closed&&key.equals(target.getTag()))target.setImageBitmap(bitmap);});}
-    private boolean ensureThumbnail(NikkiSyncClient client,app.nikkisync.mobile.model.Models.PairedServer server,AssetSummary asset,boolean evict,long ticket,boolean allowOriginal)throws Exception{
+    private void show(ImageView target,String key,Bitmap bitmap,BooleanSupplier active){
+        main.post(()->{if(!closed&&active.getAsBoolean()&&key.equals(target.getTag()))target.setImageBitmap(bitmap);});
+    }
+    private boolean ensureThumbnail(NikkiSyncClient client,app.nikkisync.mobile.model.Models.PairedServer server,AssetSummary asset,boolean evict,long ticket,boolean allowOriginal,PhotoRequests.Binding binding)throws Exception{
         if(!shared(server,asset))throw new java.io.IOException("Photo outside shared library");
-        synchronized(downloadLocks[(PhotoCacheKey.thumbnail(server,asset).hashCode()&0x7fffffff)%downloadLocks.length]){
+        try(var slot=requests.retain("thumbnail:"+PhotoCacheKey.thumbnail(server,asset))){synchronized(slot){
+            if(!shared(server,asset)||closed||(ticket!=0&&ticket!=warmGeneration.get()))return false;
             if(photos.thumbnail(server,asset).isFile()||photos.pinned(server,asset).isFile())return true;
             if(ensureLocalThumbnail(server,asset,evict))return true;
             try {
-                return downloadThumbnail(client,server,asset,evict,ticket,false);
+                return downloadThumbnail(client,server,asset,evict,ticket,false,binding);
             } catch (IOException unavailable) {
                 // The original has its own resource ID and verified content hash.
                 // Resize it into the small cache so future visits stay offline.
                 if(!allowOriginal||asset.fullPreviewResourceId()==null
                         ||java.util.Objects.equals(PhotoCacheKey.resource(asset,false),PhotoCacheKey.resource(asset,true))
                         ||closed||!networkAvailable||!shared(server,asset)||Thread.currentThread().isInterrupted()
-                        ||(ticket!=0&&ticket!=warmGeneration.get()))throw unavailable;
-                return downloadThumbnail(client,server,asset,evict,ticket,true);
+                        ||(binding!=null&&!binding.active())||(ticket!=0&&ticket!=warmGeneration.get()))throw unavailable;
+                return downloadThumbnail(client,server,asset,evict,ticket,true,binding);
             }
-        }
+        }}
     }
-    private boolean downloadThumbnail(NikkiSyncClient client,app.nikkisync.mobile.model.Models.PairedServer server,AssetSummary asset,boolean evict,long ticket,boolean original)throws Exception{
-        File temp=downloadPhoto(client,asset,original,ticket);
+    private boolean downloadThumbnail(NikkiSyncClient client,app.nikkisync.mobile.model.Models.PairedServer server,AssetSummary asset,boolean evict,long ticket,boolean original,PhotoRequests.Binding binding)throws Exception{
+        File temp=downloadPhoto(client,asset,original,ticket,binding);
         try {
             if(!shared(server,asset))throw new IOException("Photo outside shared library");
-            return photos.storeThumbnail(server,asset,temp,evict,()->shared(server,asset));
+            BooleanSupplier current=()->!closed&&shared(server,asset)&&(ticket==0||ticket==warmGeneration.get());
+            boolean stored=photos.storeThumbnail(server,asset,temp,evict,current);
+            // If a grid miss forced a verified original transfer, keep its display-size derivative too.
+            if(stored&&original&&ticket==0&&PhotoCacheKey.contentHash(asset,true)!=null&&current.getAsBoolean()){
+                try{photos.storePreview(server,asset,temp,current);}catch(IOException ignored){/* Small cache already committed. */}
+            }
+            return stored;
         } finally {temp.delete();}
     }
     private boolean ensureLocalThumbnail(app.nikkisync.mobile.model.Models.PairedServer server,AssetSummary asset,boolean evict)throws Exception{
@@ -350,10 +487,10 @@ public final class ImageLoader {
         // They age out under the existing legacy budget; a migration never erases a pending preview.
         return true;
     }
-    private File downloadPhoto(NikkiSyncClient client,AssetSummary asset,boolean preview,long ticket)throws Exception{
+    private File downloadPhoto(NikkiSyncClient client,AssetSummary asset,boolean preview,long ticket,PhotoRequests.Binding binding)throws Exception{
         String resource=PhotoCacheKey.resource(asset,preview);
         if(resource==null)throw new IOException("No photo resource");
-        BooleanSupplier active=()->!closed&&shared(client.server(),asset)
+        BooleanSupplier active=()->(binding==null||binding.active())&&!closed&&shared(client.server(),asset)
                 &&(ticket==0||(networkAvailable&&ticket==warmGeneration.get()));
         var spec = new PhotoTransfer.Spec(PhotoCacheKey.contentHash(asset, preview), -1,
                 256L * 1024 * 1024, preview ? 60_000 : 30_000, false);
@@ -362,7 +499,14 @@ public final class ImageLoader {
         try {
             PhotoTransfer.download(() -> {
                 HttpsURLConnection connection = photoSource.open(client, asset, resource);
-                if(ticket!=0)warmConnection=connection;
+                if(binding!=null)binding.register(connection);
+                if(ticket!=0){
+                    warmConnection=connection;
+                    if(!active.getAsBoolean()){
+                        connection.disconnect();
+                        throw new java.io.InterruptedIOException("Warm transfer cancelled");
+                    }
+                }
                 connection.setConnectTimeout(3000);connection.setReadTimeout(8000);
                 return connection;
             }, spec, active, "下载照片预览", TaskProgress.NONE, connection -> {}, () -> new FileOutputStream(temp));
@@ -371,6 +515,7 @@ public final class ImageLoader {
         } finally {
             // Only the single offline cache executor registers a warm connection.
             if (ticket != 0) warmConnection = null;
+            if(binding!=null)binding.clearConnection();
             if (!completed) temp.delete();
         }
     }
@@ -565,5 +710,5 @@ public final class ImageLoader {
         diskBytes=total;
     }
 
-    public void shutdown() { closed=true;pauseOfflineCaching();offlineExecutor.shutdownNow();executor.shutdownNow();cache.evictAll(); }
+    public void shutdown() { closed=true;pauseOfflineCaching();requests.shutdown();offlineExecutor.shutdownNow();previewExecutor.shutdownNow();executor.shutdownNow();cache.evictAll(); }
 }

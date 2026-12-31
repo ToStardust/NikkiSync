@@ -7,8 +7,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
-    <Version>1.0.39</Version>
-    <DesktopBuild Condition="'$(DesktopBuild)' == ''">2026111107</DesktopBuild>
+    <Version>1.0.48</Version>
+    <DesktopBuild Condition="'$(DesktopBuild)' == ''">2026123101</DesktopBuild>
     <MomoSupportUrl Condition="'$(MomoSupportUrl)' == ''">$(MOMO_SUPPORT_URL)</MomoSupportUrl>
   </PropertyGroup>
   <ItemGroup>

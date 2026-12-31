@@ -42,3 +42,4 @@ apps/mobile/build/
 apps/mobile/local.properties
 apps/pc-companion/src/wechat/GalleryRuntime.cjs
 apps/pc-companion/src/wechat/GalleryRuntime.mjs
+__pycache__/

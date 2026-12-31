@@ -21,6 +21,36 @@ import static org.junit.Assert.*;
 @RunWith(RobolectricTestRunner.class) @Config(sdk=35)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class PhotoCacheTest {
+    @Test public void warmPlanIgnoresMetadataButRechecksChangedPixelsAndMutableInput()throws Exception{
+        var loader=new ImageLoader(RuntimeEnvironment.getApplication());
+        try{
+            loader.setNetworkAvailable(false);
+            var field=ImageLoader.class.getDeclaredField("warmGeneration");field.setAccessible(true);
+            var counter=(java.util.concurrent.atomic.AtomicLong)field.get(loader);
+            var client=new NikkiSyncClient(PC,null);
+            var rows=new ArrayList<>(List.of(asset("a",1,"a".repeat(64))));
+            var plan=new ImageLoader.ThumbnailPlan(rows);
+            loader.warmAlbum(client,plan,null);
+            long first=counter.get();
+            rows.set(0,asset("a",2,"a".repeat(64)));
+            loader.warmAlbum(client,plan,null);
+            loader.warmThumbnails(client,rows,null);
+            assertEquals(first,counter.get());
+            rows.set(0,asset("a",2,"b".repeat(64)));
+            loader.warmThumbnails(client,rows,null);
+            assertEquals(first+1,counter.get());
+        }finally{loader.shutdown();}
+    }
+    @Test public void emptyDiskSkipsEveryAssetKey() {
+        var loader=new ImageLoader(RuntimeEnvironment.getApplication());
+        try {
+            List<AssetSummary> album=new java.util.AbstractList<>(){
+                public int size(){return 50000;}
+                public AssetSummary get(int i){throw new AssertionError("empty cache enumerated the album");}
+            };
+            assertTrue(loader.cachedAssets(PC,album).isEmpty());
+        }finally{loader.shutdown();}
+    }
     @Test public void aReadInterruptedAfterReceivingPixelsRetriesTheVisibleThumbnail() throws Exception {
         var context=RuntimeEnvironment.getApplication();
         byte[] bytes=jpeg(40,30);
@@ -159,6 +189,20 @@ public class PhotoCacheTest {
         } finally {loader.shutdown();}
     }
 
+    @Test @SuppressWarnings("unchecked") public void singleDeltaDeletionKeepsUnrelatedBitmapAndRemovesBothSizes()throws Exception{
+        var context=RuntimeEnvironment.getApplication();ImageLoader loader=new ImageLoader(context);
+        try{
+            var old=asset("delete",1,"a".repeat(64));var keep=asset("keep",1,"b".repeat(64));
+            var field=ImageLoader.class.getDeclaredField("cache");field.setAccessible(true);
+            var memory=(android.util.LruCache<String,android.graphics.Bitmap>)field.get(loader);
+            var bitmap=android.graphics.Bitmap.createBitmap(8,8,android.graphics.Bitmap.Config.ARGB_8888);
+            String small="thumbnail:"+PhotoCacheKey.thumbnail(PC,old),large="preview:"+PhotoCacheKey.preview(PC,old);
+            String retained="thumbnail:"+PhotoCacheKey.thumbnail(PC,keep);
+            memory.put(small,bitmap);memory.put(large,bitmap);memory.put(retained,bitmap);
+            loader.reconcileLibraryIds(PC,List.of("delete","keep"),List.of(keep),true);
+            assertNull(memory.get(small));assertNull(memory.get(large));assertSame(bitmap,memory.get(retained));
+        }finally{loader.shutdown();}
+    }
     @Test public void excludedAccountPendingPreviewStillOpensWhileThePhoneIsOnline()throws Exception{
         var context=RuntimeEnvironment.getApplication();AtomicInteger requests=new AtomicInteger();ImageLoader loader=new ImageLoader(context,(client,photo,id)->{requests.incrementAndGet();throw new IOException("excluded network request");});File file=source(jpeg(40,30));
         try{var photo=asset("excluded-pending",1,"a".repeat(64));loader.photos.storeThumbnail(PC,photo,file,true);loader.pinForOrganizer(PC,photo);loader.reconcileLibraryIds(PC,List.of(photo.assetId()),List.of());
@@ -281,10 +325,10 @@ public class PhotoCacheTest {
     static HttpsURLConnection connection(byte[] bytes)throws Exception {
         return connection(new ByteArrayInputStream(bytes),bytes.length,200);
     }
-    private static HttpsURLConnection connection(InputStream body,long length,int status)throws Exception {
+    static HttpsURLConnection connection(InputStream body,long length,int status)throws Exception {
         return connection(body, length, status, Map.of(), new ArrayList<>());
     }
-    private static HttpsURLConnection connection(InputStream body, long length, int status,
+    static HttpsURLConnection connection(InputStream body, long length, int status,
                                                   Map<String, String> headers, List<String> ranges) throws Exception {
         return new HttpsURLConnection(new URL("https://invalid.local/photo")){
             public int getResponseCode(){return status;} public InputStream getInputStream(){return body;}
@@ -353,7 +397,10 @@ public class PhotoCacheTest {
         var context=RuntimeEnvironment.getApplication();byte[] bytes=jpeg(48,48);AtomicInteger requests=new AtomicInteger();
         ImageLoader loader=new ImageLoader(context,(client,asset,id)->{requests.incrementAndGet();return connection(bytes);});
         try {
-            var field=ImageLoader.class.getDeclaredField("executor");field.setAccessible(true);((java.util.concurrent.ExecutorService)field.get(loader)).submit(()->{}).get();
+            // A no-op on another worker can finish before the constructor's cache trim.
+            var field=ImageLoader.class.getDeclaredField("executor");field.setAccessible(true);
+            var worker=(java.util.concurrent.ThreadPoolExecutor)field.get(loader);
+            await(()->worker.getCompletedTaskCount()>0);
             loader.photos.trim(1,0);var client=new NikkiSyncClient(PC,null);List<AssetSummary> items=List.of(asset("warm-a",1,hash(bytes)),asset("warm-b",1,hash(bytes)));
             loader.warmThumbnails(client,items,null);await(()->loader.offlineProgress().full());assertEquals(1,requests.get());
             loader.warmThumbnails(client,items,null);Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();Thread.sleep(100);assertEquals(1,requests.get());

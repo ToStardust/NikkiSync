@@ -59,9 +59,47 @@ public class GalleryBatchSelectionTest {
             assertTrue(gesture.onInterceptTouchEvent(list,sweep));assertEquals(4,adapter.selectedCount());
             MotionEvent cancel=MotionEvent.obtain(0,110,MotionEvent.ACTION_CANCEL,x,y,0);
             gesture.onTouchEvent(list,cancel);adapter.extendRangeSelection(1);assertEquals(4,adapter.selectedCount());
+            adapter.clearSelection();
+            gesture.onInterceptTouchEvent(list,down);
+            assertFalse("normal swipes belong to tabs",gesture.onInterceptTouchEvent(list,sweep));
+            adapter.beginPicking();
+            gesture.onInterceptTouchEvent(list,down);
+            assertTrue("the first sweep needs no prior check",gesture.onInterceptTouchEvent(list,sweep));
+            assertEquals(List.of(a,b,c),adapter.selectedItems());
+            gesture.onTouchEvent(list,cancel);
             down.recycle();vertical.recycle();sweep.recycle();cancel.recycle();
         } finally { controller.pause().stop().destroy(); }
     }
+    @Test public void pickingBeforeFirstCheckSupportsSweepAndEmptyScopeEndsTheMode(){
+        var adapter=adapter();var a=asset("a","2.11");var b=asset("b","2.11");
+        adapter.setItems(List.of(a,b));adapter.beginPicking();
+        assertTrue(adapter.isPicking());assertFalse(adapter.hasSelection());
+        assertTrue(adapter.beginRangeSelection(1));adapter.extendRangeSelection(2);adapter.endRangeSelection();
+        assertEquals(List.of(a,b),adapter.selectedItems());
+        adapter.resetPicks();assertTrue(adapter.isPicking());assertTrue(adapter.selectedItems().isEmpty());
+        adapter.setItems(List.of());assertFalse(adapter.isPicking());
+    }
+
+    @Test public void individualAndSweepEditsUpdateFullGroupActionWhileOtherPicksRemain(){
+        var adapter=adapter();var a=asset("a","2.11");var b=asset("b","2.11");var c=asset("c","2.10");
+        adapter.setItems(List.of(a,b,c));adapter.enableGroupSelection();adapter.toggle(c);
+        var header=adapter.onCreateViewHolder(new FrameLayout(RuntimeEnvironment.getApplication()),0);
+        adapter.onBindViewHolder(header,0);
+        var action=(Button)((ViewGroup)header.itemView).getChildAt(2);
+        adapter.registerAdapterDataObserver(new RecyclerView.AdapterDataObserver(){
+            @Override public void onItemRangeChanged(int start,int count,Object payload){
+                if(start==0)adapter.onBindViewHolder(header,0,List.of(payload));
+            }
+        });
+        action.performClick();assertEquals("取消本组",action.getText().toString());
+        adapter.toggle(a);assertEquals("全选本组",action.getText().toString());
+        assertTrue(adapter.beginRangeSelection(1));adapter.endRangeSelection();
+        assertEquals("取消本组",action.getText().toString());
+        adapter.setItems(List.of(a,c));adapter.onBindViewHolder(header,0);
+        assertEquals("取消本组",action.getText().toString());
+        action.performClick();assertEquals(List.of(c),adapter.selectedItems());
+    }
+
     @Test public void groupButtonSelectsOnlyItsVisibleVersionAndCanUndo() {
         var adapter=adapter();
         var a=asset("a","2.11");var b=asset("b","2.11");var c=asset("c","2.10");
@@ -69,10 +107,12 @@ public class GalleryBatchSelectionTest {
         var holder=adapter.onCreateViewHolder(new FrameLayout(RuntimeEnvironment.getApplication()),0);
         adapter.onBindViewHolder(holder,0);
         Button button=(Button)((ViewGroup)holder.itemView).getChildAt(2);
-        assertEquals("全选",button.getText().toString());button.performClick();
+        assertEquals("全选本组",button.getText().toString());
+        assertTrue(button.getLayoutParams().height>=Math.round(button.getResources().getDisplayMetrics().density*48));
+        button.performClick();
         assertEquals(3,adapter.selectedCount());
         adapter.onBindViewHolder(holder,0);
-        assertEquals("取消全选",button.getText().toString());button.performClick();
+        assertEquals("取消本组",button.getText().toString());button.performClick();
         assertEquals(List.of(c),adapter.selectedItems());
     }
     @Test public void recentHeaderSelectsOnlyCurrentBatchAndCanUndo() {
@@ -82,10 +122,26 @@ public class GalleryBatchSelectionTest {
         var holder=adapter.onCreateViewHolder(new FrameLayout(RuntimeEnvironment.getApplication()),0);
         adapter.onBindViewHolder(holder,0);
         Button button=(Button)((ViewGroup)holder.itemView).getChildAt(2);
-        assertEquals("全选",button.getText().toString());button.performClick();
+        assertEquals("全选本组",button.getText().toString());button.performClick();
         assertEquals(List.of(newOne,newTwo),adapter.selectedItems());
         adapter.onBindViewHolder(holder,0);button.performClick();
         assertTrue(adapter.selectedItems().isEmpty());
+    }
+    @Test public void draggingAcrossFiveHundredPhotosOnlyInvalidatesTheChangedRange(){
+        var adapter=adapter();var photos=new java.util.ArrayList<AssetSummary>();
+        for(int i=0;i<500;i++)photos.add(asset("asset_"+i,"2.9"));
+        adapter.setItems(photos);adapter.toggle(photos.get(499));
+        int[] dirty={0};
+        adapter.registerAdapterDataObserver(new RecyclerView.AdapterDataObserver(){
+            @Override public void onItemRangeChanged(int start,int count,Object payload){dirty[0]+=count;}
+        });
+        assertTrue(adapter.beginRangeSelection(200));
+        for(int i=201;i<=499;i++)adapter.extendRangeSelection(i);
+        assertEquals(301,adapter.selectedCount());assertTrue(dirty[0]<=302);
+        adapter.extendRangeSelection(100);
+        assertEquals(102,adapter.selectedCount());assertTrue(adapter.isSelected(photos.get(499)));
+        adapter.extendRangeSelection(200);assertEquals(2,adapter.selectedCount());
+        adapter.endRangeSelection();adapter.toggle(photos.get(199));assertEquals(List.of(photos.get(499)),adapter.selectedItems());
     }
     @Test public void sweepCrossesVersionHeadersAndBacktrackingRestoresPriorSelections() {
         var adapter=adapter();

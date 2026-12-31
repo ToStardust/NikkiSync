@@ -33,6 +33,21 @@ test('renewed gallery QR uses the current network instead of the startup address
   assert.deepEqual(hosts,['192.168.137.1','10.1.4.35']);assert.deepEqual(qrHosts,hosts);
  }finally{await service.stop();}
 });
+test('only the current QR address match is available to local checks, including alternate adapters',async()=>{
+ const {WeChatGalleryService}=await import('../../apps/pc-companion/dist/src/wechat/WeChatGalleryService.js');
+ const service=new WeChatGalleryService({host:'192.168.1.7',hosts:()=>['10.1.2.3'],snapshot:async()=>({count:0}),
+  qrSvg:async()=>'<svg/>',listen:async config=>({port:config.port,stop:async()=>{}})});
+ try{
+  assert.equal(service.matchesCurrentAddress('192.168.1.7'),undefined);
+  await service.start();
+  assert.equal(service.matchesCurrentAddress('192.168.1.7'),true);
+  assert.equal(service.matchesCurrentAddress('10.1.2.3'),true);
+  assert.equal(service.matchesCurrentAddress('192.168.2.7'),false);
+  assert.equal(service.matchesCurrentAddress(''),undefined);
+  assert.doesNotMatch(JSON.stringify(service.status()),/192\.168|10\.1\.2|host|key/i);
+ }finally{await service.stop();}
+ assert.equal(service.matchesCurrentAddress('192.168.1.7'),undefined);
+});
 test('integrated desktop QR/status/close uses local token and never exposes QR secret via status',async()=>{
  const {createDesktopControlServer}=await import('../../apps/pc-companion/dist/src/desktop/DesktopControlServer.js');
  let started=0,closed=0;
@@ -41,7 +56,7 @@ test('integrated desktop QR/status/close uses local token and never exposes QR s
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
  const base='http://127.0.0.1:'+server.address().port;
  try{
-  const html=await(await fetch(base)).text();assert.match(html,/首次使用引导/);assert.match(html,/id="wechat-start"/);assert.match(html,/id="wechat-modal"/);assert.match(html,/Android App/);assert.equal(started,0,'rendering must not start sharing');
+  const html=await(await fetch(base)).text();assert.match(html,/首次使用引导/);assert.match(html,/id="wechat-start"/);assert.match(html,/id="wechat-modal"/);assert.match(html,/安卓 App/);assert.equal(started,0,'rendering must not start sharing');
   const token=/name="nikkisync-desktop-token" content="([^"]+)"/.exec(html)?.[1];assert.ok(token);
   const headers={'X-NikkiSync-Desktop-Token':token};
   assert.equal((await fetch(base+'/api/wechat/session',{method:'POST'})).status,403);

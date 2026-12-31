@@ -9,6 +9,21 @@ public class RecycleOnlyTests
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     private static extern bool CreateHardLink(string newName,string existingName,IntPtr securityAttributes);
 
+    [Fact]public void ExtraLinkAfterLeaseInvalidatesTheFinalPreflight()
+    {
+        string dir=Path.Combine(Path.GetTempPath(),"momo-links-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);
+        try
+        {
+            string path=Path.Combine(dir,"photo.jpeg");
+            File.WriteAllText(path,"original");
+            var hash=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
+            using var lease=RecycleOnly.OpenVerified(path,hash,8);
+            Assert.NotNull(lease);Assert.True(lease.IsCurrent());
+            Assert.True(CreateHardLink(Path.Combine(dir,"extra.jpeg"),path,IntPtr.Zero));
+            Assert.False(lease.IsCurrent());Assert.Equal("original",File.ReadAllText(path));
+        }
+        finally{Directory.Delete(dir,true);}
+    }
     [Fact]public void EnumerateHardLinksAndGuardEachSelectedPath()
     {
         string dir=Path.Combine(Path.GetTempPath(),"momo-hardlinks-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);

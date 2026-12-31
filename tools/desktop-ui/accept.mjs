@@ -19,7 +19,8 @@ const server = createDesktopControlServer({
   getStatus: () => status,
   createPairingUri: () => 'NikkiSync desktop UI preview - not a pairing or photo connection',
   qrSvg: async () => code,
-  brandImage: await readFile(join(root, 'assets/branding/momo-camera.png')),
+  brandImage: await readFile(join(root, 'assets/branding/momo-camera-store-512.png')),
+  wechatEntryImage: await readFile(join(root, 'assets/branding/momo-camera-store-512.png')),
   wechatGallery: {
     start: async () => { state = 'waiting'; starts++; return { state, photoCount: 215, originalsSent: 0, expiresAt: new Date(Date.now() + 600000).toISOString(), qrSvg: code }; },
     stop: async () => { state = 'closed'; stops++; },
@@ -35,20 +36,31 @@ try {
   const page = await browser.newPage({ viewport: { width: 1020, height: 740 }, deviceScaleFactor: 1 });
   page.on('pageerror', (error) => failures.push(error.message));
   await page.goto(base);
-  await page.getByRole('heading', { name: '暖暖相册', exact: true }).waitFor();
+  await page.getByRole('heading', { name: '手机连接', exact: true }).waitFor();
   assert.equal(await page.locator('#desktop-assets').textContent(), '224');
   assert.equal(await page.locator('#android-first-pairing').count(), 0);
   assert.equal(await page.locator('#wechat-modal').isVisible(), false);
-  const action = await page.locator('#wechat-start').evaluate(element => {
+  const colors = element => {
     const style = getComputedStyle(element);
     const l = color => color.match(/\d+/g).slice(0, 3).map(Number).map(v => {
       const n = v / 255; return n <= .04045 ? n / 12.92 : ((n + .055) / 1.055) ** 2.4;
     }).reduce((sum, n, i) => sum + n * [.2126, .7152, .0722][i], 0);
     return { background: style.backgroundColor, foreground: style.color, contrast: (l(style.backgroundColor) + .05) / (l(style.color) + .05) };
-  });
+  };
+  const action = await page.locator('#renew').evaluate(colors);
   assert.equal(action.background, 'rgb(246, 188, 192)');
   assert.equal(action.foreground, 'rgb(98, 66, 90)');
   assert.ok(action.contrast >= 4.5);
+  assert.ok((await page.locator('#wechat-start').evaluate(colors)).contrast >= 4.5);
+  assert.equal(await page.locator('#wechat-entry-code').evaluate(e=>e.open),false);
+  for(const [width,height] of [[1004,680],[584,494]]){
+    await page.setViewportSize({width,height});
+    for(const id of ['renew','wechat-start','open-wechat-self-check','open-scan-settings']){
+      const box=await page.locator('#'+id).boundingBox();
+      assert.ok(box&&box.y>=0&&box.y+box.height<=height&&box.x>=0&&box.x+box.width<=width,id+' outside '+width);
+    }
+  }
+  await page.setViewportSize({width:1020,height:740});
   await page.screenshot({ path: join(output, 'desktop-connected.png'), fullPage: true });
 
   await page.getByRole('button', { name: '同步设置', exact: true }).click();
@@ -63,16 +75,22 @@ try {
   assert.equal(await page.locator('.app-shell').evaluate((element) => element.inert), true);
   await page.screenshot({ path: join(output, 'desktop-wechat-dialog.png'), fullPage: true });
   await page.keyboard.press('Shift+Tab');
-  assert.equal(await page.locator('#wechat-renew').evaluate((element) => element === document.activeElement), true);
+  assert.equal(await page.locator('#wechat-stop').evaluate((element) => element === document.activeElement), true);
   await page.keyboard.press('Tab');
   assert.equal(await page.locator('#wechat-close').evaluate((element) => element === document.activeElement), true);
   await page.keyboard.press('Escape');
   await page.locator('#wechat-modal').waitFor({ state: 'hidden' });
   await page.waitForFunction(() => !document.querySelector('#wechat-start').disabled);
-  assert.equal(stops, 1);
+  assert.equal(stops, 0, 'closing the QR leaves the session alive');
   assert.equal(await page.locator('#wechat-qr svg').count(), 0);
   assert.equal(await page.locator('.app-shell').evaluate((element) => element.inert), false);
   assert.equal(await page.locator('#wechat-start').evaluate((element) => element === document.activeElement), true);
+  await page.locator('#wechat-start').click();
+  await page.locator('#wechat-qr svg').waitFor();
+  assert.equal(starts,1);
+  await page.locator('#wechat-stop').click();
+  await page.waitForFunction(() => !document.querySelector('#wechat-start').disabled);
+  assert.equal(stops,1,'only explicit stop ends the session');
 
   await page.locator('#renew').click();
   await page.locator('#modal-qr svg').waitFor();

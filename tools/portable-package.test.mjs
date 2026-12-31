@@ -3,6 +3,16 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 const read = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
 
+test('background icon staging cannot interrupt a connected phone', () => {
+  const shell = read('apps/windows-shell/MainWindow.xaml.cs');
+  const check = shell.slice(shell.indexOf('private async Task CheckIconUpdatesQuietlyAsync'), shell.indexOf('private async Task CheckForUpdatesQuietlyAsync'));
+  assert.match(check, /CheckWithRetryAsync/);
+  assert.doesNotMatch(check, /RestartSyncServiceAsync|StopAsync|ActivatePrepared|RetryStartup/);
+  assert.equal(shell.match(/\.ActivatePrepared\(/g)?.length, 1);
+  assert.ok(shell.indexOf('.ActivatePrepared(') < shell.indexOf('_service.StartAsync('));
+  assert.match(shell, /await _service\.StopAsync\(\)/);
+});
+
 test('both Windows builders explicitly support CPUs without AVX2', () => {
   for (const path of ['apps/windows-shell/package-portable.ps1', 'apps/windows-shell/package.ps1']) {
     assert.match(read(path), /--target=bun-windows-x64-baseline\b/);

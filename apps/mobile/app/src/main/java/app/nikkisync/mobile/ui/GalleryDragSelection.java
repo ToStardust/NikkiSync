@@ -40,7 +40,7 @@ public final class GalleryDragSelection extends RecyclerView.SimpleOnItemTouchLi
             downX = x = event.getX();
             downY = y = event.getY();
             anchor = position(x, y);
-        } else if (event.getActionMasked() == MotionEvent.ACTION_MOVE && adapter.hasSelection()
+        } else if (event.getActionMasked() == MotionEvent.ACTION_MOVE && adapter.isPicking()
                 && Math.abs(event.getX() - downX) > slop
                 && Math.abs(event.getX() - downX) > Math.abs(event.getY() - downY)) {
             dragging = adapter.beginRangeSelection(anchor);

@@ -1,4 +1,5 @@
 const { parseGalleryQr, connectGallery } = require('../../lib/gallery-channel.js');
+const { connectionGuidance, resetGuidance } = require('../../lib/connection-guidance.js');
 const { saveOriginalBatch } = require('../../lib/original-save.js');
 const { createIconCache } = require('../../lib/icon-cache.js');
 const { createGalleryCache } = require('../../lib/gallery-cache.js');
@@ -33,7 +34,7 @@ Page({
     windowWidth:400,viewerImageWidth:400,viewerImageHeight:800,writeExif:true,exportEnabled:false,browseEnabled:false,viewerRotation:0,viewerMime:'image/jpeg',rotationWidth:400,rotationHeight:800,groups:[],libraryTotal:0,
     searchText:'',filterVersion:'',filterFrom:'',filterTo:'',filtersOpen:false,filterActive:false,versionOptions:[{label:'全部版本',version:''}],versionIndex:0,
     outfitItems:[],outfitTotal:0,outfitOffset:0,outfitNext:null,outfitNote:'',
-    ambientPath: '', pageStart: 0, pageEnd: 0, loaded: 0, dateSummary: '', message: '', connectionDiagnostic: '' },
+    ambientPath: '', pageStart: 0, pageEnd: 0, loaded: 0, dateSummary: '', message: '', ...resetGuidance },
   onLoad() { this._alive = true; this._generation = 0; this._connectionEpoch = 0; this._popupEpoch = 0; this._saveEpoch = 0; this._metadataEpoch = 0; this._viewerSeq = 0; this._popupClosing = false; this._files = new Set();
     this.initProfile?.();
     this._selected = new Set(); this._saved = new Map(); this._retryIds = []; this._previewCache = new Map(); this._hdEpoch = 0; this._polls = 0; this._infoSeq=0;this._motionTimers={};this._motionSerial={};this.resetViewerGesture();
@@ -106,29 +107,33 @@ Page({
     this.stopRefresh(); this.discardOriginal();if(!retained){this._selected.clear();this._saved.clear();}this._retryIds=[];
     this._saveJob?.cancel(); this._popupEpoch++; this._popupClosing = false;if(!retained){this._channel?.close();this._connectionEpoch++;}this.clearFiles(retained);
     if (this._alive) this.setData({resumeAvailable:!!retained,connectionOpen: false, ambientPath: '', saving: false, saveStopping: false, retryCount: 0, infoOpen: false, infoMounted: false, infoExpanded: false, infoPhase: 'exit', viewerClosing: false, viewerPhase: 'open', infoLoading: false, hdLoading: false, downloadEnabled: false, selectedCount:this._selected.size, selectionMode:retained&&this.data.selectionMode});
-    if (this._alive && !this._scanning) this.setData({ connected: false, busy: false, photos: [],groups:[], selectedPath: '', viewerOpen: false, viewerChrome: true, message:retained?'连接已暂停，回到前台后自动恢复。':'连接已关闭。重新连接需要电脑生成新浏览码。' });
+    if (this._alive && !this._scanning) this.setData({ connected: false, busy: false, photos: [],groups:[], selectedPath: '', viewerOpen: false, viewerChrome: true, message:retained?'连接已暂停，回到前台后自动恢复。':this.data.connectionTitle?this.data.message:'连接已关闭。重新连接需要电脑生成新浏览码。' });
   },
   onUnload() {this.stopDeletionPolling?.();this._alive=false;this._active=false;this._resumable=false;this.stopResume();this.closeShareCard();this.resetViewerGesture();this.stopRefresh(); this.discardOriginal();this._pending=null;this._saveEpoch++;this._metadataEpoch++;this._saveJob?.cancel();this._selected.clear();this._saved.clear();this._retryIds=[];this._popupEpoch++;this._generation++;this._connectionEpoch++;this._channel?.close();this.clearFiles();},
   stopResume(){if(typeof clearTimeout==='function')clearTimeout(this._resumeTimer);this._resumeTimer=null;},
   resumeConnection(){
     if(!this._alive||!this._active||!this._resumable||this.data.busy)return;
-    this.stopResume();this._resumeAttempts++;this.setData({busy:true,message:'正在恢复与电脑的连接…'});
+    this.stopResume();this._resumeAttempts++;this.setData({...resetGuidance,busy:true,message:'正在恢复与电脑的连接…'});
     if(!this._channel?.resume?.()&&this._resumable)this.setData({busy:false,message:'恢复暂未成功，请确认电脑仍在运行并连接同一 Wi-Fi，再点重试连接。'});
   },
-  connectionInterrupted(){
+  connectionInterrupted(detail){
     this.stopDeletionPolling?.();
     this.stopRefresh();this._generation++;this._metadataEpoch++;this._resumeOffset=Math.max(0,this.data.pageStart-1);
     if(!this._alive)return;
     this.setData({connected:false,busy:false,downloadEnabled:false,hdLoading:false,infoLoading:false,resumeAvailable:this._resumable,message:this._resumable?'连接暂时中断，正在等待恢复。':'连接已结束，请重新扫码。'});
+    this.stopResume();
+    const guidance=detail?.phase==='C02'?connectionGuidance('',detail,this._resumable):null;
+    if(guidance)this.setData(guidance);
+    if(guidance?.connectionReason==='permission')return;
     if(this._active&&this._resumable&&this._resumeAttempts<3&&typeof setTimeout==='function'){
       this.stopResume();this._resumeTimer=setTimeout(()=>{this._resumeTimer=null;this.resumeConnection();},1000*(this._resumeAttempts+1));
-    }else if(this._active&&this._resumable)this.setData({message:'暂时连不上电脑，请确认同一 Wi-Fi 和电脑仍在运行，再点重试连接。'});
+    }else if(!guidance&&this._active&&this._resumable)this.setData({message:'暂时连不上电脑，请确认同一 Wi-Fi 和电脑仍在运行，再点重试连接。'});
   },
   removeFile(path) { if (!path) return; this._files.delete(path); try { wx.getFileSystemManager().unlink({ filePath: path, fail() {} }); } catch (_) {} },
   clearFiles(keepPreviews=false) {this.discardLive();this._liveIds.clear();this._outfitEpoch++;this._outfitBusy=0;if(!keepPreviews){this._outfits.clear();this._details.clear();}this._iconCache?.release(keepPreviews);this._galleryCache?.flush();const retained=keepPreviews?new Set(this._previewCache.values()):new Set();for(const path of Array.from(this._files))if(!retained.has(path))this.removeFile(path);if(!keepPreviews)this._previewCache.clear();},
   scanPc() {
     if (!this._alive || !this._active || this.data.busy || this.data.saving || this.data.infoLoading || this.data.hdLoading) return;
-    this.stopDeletionPolling?.();this._deletionCancel=new Set();this.setData({deletionEnabled:false,deletionItems:[],viewerDeletionId:'',deletionMessage:'',deletionOpen:false,connectionDiagnostic:''});
+    this.stopDeletionPolling?.();this._deletionCancel=new Set();this.setData({deletionEnabled:false,deletionItems:[],viewerDeletionId:'',deletionMessage:'',deletionOpen:false,...resetGuidance});
     this._resumable=false;this._resumeOffset=0;this._resumeAttempts=0;this.stopResume();this.setData({resumeAvailable:false});
     this.resetViewerGesture();this.stopRefresh(); this.discardOriginal(); this._selected.clear(); this._saved.clear(); this._retryIds=[]; this._polls=0;this._hdFailedId='';
     this._metadataEpoch++;this._rotations.clear();this._query={};this.setData({groups:[],exportEnabled:false,browseEnabled:false,searchText:'',filterVersion:'',filterFrom:'',filterTo:'',versionIndex:0,filterActive:false});
@@ -142,23 +147,22 @@ Page({
   },
   connect(config) {
     if (!this._alive || !this._active) return; const epoch = ++this._connectionEpoch;
-    this.setData({ busy: true, message: '正在连接电脑…', connectionDiagnostic: '' });
+    this.setData({ busy: true, message: '正在连接电脑…', ...resetGuidance });
     this._channel = connectGallery(wx, config, {
       progress:message=>{if(this._alive&&this._active&&epoch===this._connectionEpoch)this.setData({message});},
       ready: capabilities => { if (!this._alive || !this._active || epoch !== this._connectionEpoch) return;
         this._resumable=!!capabilities?.resume;this._resumeAttempts=0;this.stopResume();this.setData({deletionEnabled:!!capabilities?.deletion});this.scheduleDeletionPolling?.();
-        this.setData({ connected: true, busy: false,resumeAvailable:false,downloadEnabled: !!capabilities?.download,exportEnabled:!!capabilities?.export,browseEnabled:!!capabilities?.browse }); this.loadPage(this._resumeOffset); this.scheduleRefresh();this.scheduleDeletionPolling?.(); },
-      disconnected:()=>{if(this._alive&&epoch===this._connectionEpoch)this.connectionInterrupted();},
-      failed: message => {
+        this.setData({ ...resetGuidance,message:'',connected: true, busy: false,resumeAvailable:false,downloadEnabled: !!capabilities?.download,exportEnabled:!!capabilities?.export,browseEnabled:!!capabilities?.browse }); this.loadPage(this._resumeOffset); this.scheduleRefresh();this.scheduleDeletionPolling?.(); },
+      disconnected:detail=>{if(this._alive&&epoch===this._connectionEpoch)this.connectionInterrupted(detail);},
+      failed: (message,detail) => {
         if (!this._alive || epoch !== this._connectionEpoch) return;
         this._resumable=false;this._generation++;this._metadataEpoch++;
         this.stopResume();this.stopRefresh();this.stopDeletionPolling?.();this.clearFiles();
-        const diagnostic = /（(C0[1-7])：([^）]+)）/.exec(message);
+        this._connectionEpoch++;
         this.setData({
           connected:false,busy:false,resumeAvailable:false,hdLoading:false,infoLoading:false,
           photos:[],groups:[],ambientPath:'',selectedPath:'',viewerOpen:false,
-          message:diagnostic?message.replace(diagnostic[0], '（'+diagnostic[2]+'）'):message,
-          connectionDiagnostic:diagnostic?diagnostic[1]:'',
+          ...connectionGuidance(message,detail),
         });
       }
     });

@@ -5,6 +5,7 @@ import app.nikkisync.mobile.security.DeviceIdentity;
 import app.nikkisync.mobile.security.PinnedTls;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -13,12 +14,14 @@ import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.zip.GZIPInputStream;
 
 import app.nikkisync.mobile.util.Hex;
 
 import javax.net.ssl.HttpsURLConnection;
 
 public final class SignedHttpClient {
+    private static final int MAX_GZIP_JSON_BYTES = 8 * 1024 * 1024;
     private final PairedServer server;
     private final DeviceIdentity identity;
     private final PinnedTls tls;
@@ -48,6 +51,10 @@ public final class SignedHttpClient {
 
     public String json(String method, String pathAndQuery) throws Exception {
         HttpsURLConnection connection = open(method, pathAndQuery, new byte[0], true);
+        if ("GET".equals(method) && (pathAndQuery.equals("/v1/assets") || pathAndQuery.startsWith("/v1/assets?")
+                || pathAndQuery.startsWith("/v1/changes?"))) {
+            connection.setRequestProperty("Accept-Encoding", "gzip");
+        }
         return readUtf8(connection);
     }
 
@@ -104,15 +111,25 @@ public final class SignedHttpClient {
     public static String readUtf8(HttpsURLConnection connection) throws Exception {
         int status = connection.getResponseCode();
         InputStream input = status >= 200 && status < 300 ? connection.getInputStream() : connection.getErrorStream();
-        String body = input == null ? "" : new String(readAll(input), StandardCharsets.UTF_8);
+        String body = "";
+        if (input != null) {
+            // A transparent decoder removes Content-Encoding. Never inflate an already decoded page.
+            boolean gzip = "gzip".equalsIgnoreCase(connection.getContentEncoding());
+            try (input; InputStream data = gzip ? new GZIPInputStream(input, 16 * 1024) : input) {
+                body = new String(readAll(data, gzip ? MAX_GZIP_JSON_BYTES : Integer.MAX_VALUE), StandardCharsets.UTF_8);
+            }
+        }
         if (status < 200 || status >= 300) throw new HttpStatusException(status, body);
         return body;
     }
 
-    private static byte[] readAll(InputStream input) throws Exception {
-        try (input; ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+    private static byte[] readAll(InputStream input, int limit) throws IOException {
+        try (ByteArrayOutputStream output = new ByteArrayOutputStream()) {
             byte[] buffer = new byte[16 * 1024]; int read;
-            while ((read = input.read(buffer)) >= 0) output.write(buffer, 0, read);
+            while ((read = input.read(buffer)) >= 0) {
+                if (read > limit - output.size()) throw new IOException("图库解压数据过大");
+                output.write(buffer, 0, read);
+            }
             return output.toByteArray();
         }
     }

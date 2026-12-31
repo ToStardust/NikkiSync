@@ -84,9 +84,23 @@ TXT currently carries `serverId`, protocol version and port. IP address changes 
 
 ## Revision semantics
 
-The server does not trust WebSocket delivery as durable state. It records the library revision at server startup, broadcasts new `change_journal` rows in order, and exposes `/v1/changes?after=N` for reconnect recovery.
+WebSocket events are hints. The first subscriber starts polling at the current library revision. Every subscriber receives `server.hello` and uses its own last applied revision with `/v1/changes?after=N` to recover missed changes. Both paths recheck the same UID and source-root rules as the gallery. Hidden rows advance the private broadcast cursor silently. A sharing change or uncertain ownership produces a single ID-free `library.rescan.completed` hint for that window. Its zero count conveys no private asset count.
 
-If the requested revision predates retained journal history, the API returns `fullResyncRequired=true`; otherwise changes are returned in ascending revision order.
+The v1 response keeps the global `libraryRevision`. Each page contains up to 1,000 authorized events in revision order, possibly with gaps. Resume a nonempty page after its last event, or replace the snapshot and use that snapshot's revision. An empty page without a reset covers the entire interval through `libraryRevision`. Never skip a nonempty page by recording the global head alone. On scope changes, uncertain ownership, missing history or a cursor ahead of the database, `fullResyncRequired=true` with no IDs requests a fresh authorized snapshot. Normal soft deletes retain enough ownership information to deliver a visible tombstone.
+
+### Applying small changes with v1
+
+An Android client with a complete snapshot at revision N can reuse a non-reset change page with fewer than 1,000 events. Keep the last event for each visible asset. For 1 to 128 distinct IDs, request the signed `/v1/assets?limit=K&afterRevision=N&includeDeleted=true`, where K is the distinct count plus one. This uses the existing gallery filters and authorization. The extra slot helps detect a server ignoring the revision filter.
+
+Require the same library revision, no continuation cursor and exactly one matching summary per ID, including matching revisions and deletion states. Remove deleted rows and preserve gallery order. If v1 lacks a timestamp needed for placement, a short, verified gallery prefix may establish the order. Commit the rows and their revision together against the original local scope and revision. Reconnect also checks the first item against the merged result. WebSocket hints alone never advance the snapshot.
+
+Use the ordinary authorized gallery for resets, unsupported filters, partial pages or uncertain order. If the revision changes between reads, check the journal again for a sharing change before replacing the snapshot. A dropped connection or failed authentication cannot commit a partial update. Older clients can continue using full pagination.
+
+### Optional gzip for signed sync pages
+
+Only successful GET responses for `/v1/assets` and `/v1/changes` support gzip. A client explicitly offering gzip must also accept an uncompressed response unless it refuses identity. Read the response's `Content-Encoding` before parsing JSON. `Content-Length` covers the transmitted bytes. A client that cannot decode gzip can omit the offer or request `identity`. The v1 JSON, signature input and cursors remain unchanged.
+
+Pages normally qualify from 4 KiB through 8 MiB before compression. The server limits concurrent encodes to two and rechecks pairing and the library revision before sending. If the revision changes, it reads a fresh authorized page. Range requests, errors, media, detail routes and WebSocket frames bypass the encoder. Set `NIKKISYNC_SYNC_GZIP=0` before starting the service to disable gzip independently of batched resource queries.
 
 ## Database additions
 
@@ -94,7 +108,7 @@ No migration/schema change was required for M1.1. Existing M0 tables already con
 
 Added repositories/helpers:
 
-- `SyncReadRepository` — stable read model for assets/resources/changes and current/minimum revision.
+- `SyncReadRepository` — scoped reads for assets, resources and journal windows, with separate global and broadcast revisions.
 - `AppSettingsRepository` — persistent local server/TLS identity.
 - pairing session create/consume and device last-seen helpers.
 

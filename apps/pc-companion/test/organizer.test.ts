@@ -14,6 +14,10 @@ import {DesktopStatusService} from '../src/desktop/DesktopStatusService.js'
 import {LocalSyncServer} from '../src/server/LocalSyncServer.js'
 import {PairingService} from '../src/server/PairingService.js'
 
+// Standalone Bun loads the packaged SQL beside its executable. Tests use the
+// same source schema without changing the runtime or requiring a release build.
+const fixtureSchema=process.versions.bun?await readFile(path.resolve('packages/database/migrations/0001_initial.sql'),'utf8'):undefined
+
 async function sync(queue:DeletionQueue,device:string,intents:DeleteIntent[]){await queue.sync(device,intents);await queue.idle();return queue.list(device)}
 function deferred(){let resolve!:()=>void;const promise=new Promise<void>(done=>resolve=done);return {promise,resolve}}
 async function twoPhotos(f:Awaited<ReturnType<typeof fixture>>){
@@ -28,7 +32,7 @@ async function fixture(){
  await mkdir(hq,{recursive:true});await mkdir(screen,{recursive:true});await writeFile(path.join(game,'InfinityNikki.exe'),'')
  const jpeg=Buffer.from([255,216,255,218,0,2,1,2,3,255,217]),source=path.join(hq,'photo.jpeg'),copy=path.join(screen,'photo.jpeg')
  await writeFile(source,Buffer.concat([jpeg,Buffer.from('native parameters')]));await writeFile(copy,jpeg);await writeFile(path.join(screen,'other.jpeg'),'different image');await writeFile(path.join(hq,'photo.bin'),'unrecognized companion retained')
- const db=new DatabaseManager();db.initialize();const scanner=new ScannerService(db,{startingPaths:[game],runningExecutablePaths:[],watcher:false,stability:{pollIntervalMs:0,stableChecks:1,maxWaitMs:1000}});await scanner.start()
+ const db=new DatabaseManager();db.initialize(fixtureSchema);const scanner=new ScannerService(db,{startingPaths:[game],runningExecutablePaths:[],watcher:false,stability:{pollIntervalMs:0,stableChecks:1,maxWaitMs:1000}});await scanner.start()
  const asset=db.connection.prepare("SELECT a.* FROM assets a JOIN resources r ON a.asset_id=r.asset_id WHERE r.source_path=?").get(source)
  let now=100000;const moved:string[]=[];const recycle=async(file:{path:string})=>{moved.push(file.path);await rename(file.path,file.path+'.recycled')}
  const queue=new DeletionQueue(db,()=>scanner.getScanRoots(),()=>scanner.fullScan(),recycle,()=>now)
@@ -70,8 +74,26 @@ test('a signed 500-photo modern confirmation fits the transport without splittin
  }finally{await mobile.stop();await queue.stop();await f.close()}
 })
 
+async function generatedPhotos(f:Awaited<ReturnType<typeof fixture>>,count:number,parts:number){
+ const assets=new AssetRepository(f.db),resources=new ResourceRepository(f.db),intents:DeleteIntent[]=[]
+ for(let i=0;i<count;i++){
+   const assetId='asset_'+i.toString(16).padStart(32,'0'),revision=assets.create({assetId,assetType:'photo',assetState:'ready',discoveredAt:'2026-01-01T00:00:00Z'})
+   for(let j=0;j<parts;j++){
+     const name=`fixture-${i}-${j}.jpeg`,file=path.join(f.hq,name),bytes=Buffer.from(`generated test ${i}/${j}`);await writeFile(file,bytes)
+     const roles=['source_high_quality','source_low_quality','source_primary'] as const
+     resources.create({resourceId:`resource_${i}_${j}`,assetId,role:roles[j]!,fileName:name,sourcePath:file,pathKey:file.toLowerCase(),mimeType:'image/jpeg',fileExt:'.jpeg',sizeBytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')})
+   }
+   intents.push({id:randomUUID(),assetId,revision,batchVerification:true,mediaFingerprint:mediaFingerprint(f.db.connection.prepare('SELECT * FROM resources WHERE asset_id=?').all(assetId))!})
+ }
+ return intents
+}
+async function confirmedBatch(queue:DeletionQueue,intents:DeleteIntent[]){
+ await sync(queue,'phone',intents);assert.equal((await queue.approveMany(intents.map(item=>item.id))).approved,intents.length)
+ const challenges=await queue.sync('phone',intents)
+ return intents.map(item=>({...item,approval:challenges.find(row=>row.id===item.id)!.approval!}))
+}
 test('450 distinct photos spanning native chunks keep exact partial results and never replay failed files',async()=>{
- const f=await fixture(),assets=new AssetRepository(f.db),resources=new ResourceRepository(f.db),intents:DeleteIntent[]=[],calls:string[][]=[]
+ const f=await fixture(),calls:string[][]=[]
  let rescans=0
  const queue=new DeletionQueue(f.db,()=>[f.hq],async()=>{rescans++},undefined,()=>100000,undefined,{
   exportsFor:()=>[],recycleMany:async files=>{
@@ -84,25 +106,211 @@ test('450 distinct photos spanning native chunks keep exact partial results and 
   }
  })
  try{
-  for(let i=0;i<450;i++){
-   const assetId='asset_'+i.toString(16).padStart(32,'0'),revision=assets.create({assetId,assetType:'photo',assetState:'ready',discoveredAt:'2026-01-01T00:00:00Z'})
-   for(let j=0;j<3;j++){
-    const name=`fixture-${i}-${j}.jpeg`,file=path.join(f.hq,name),bytes=Buffer.from(`generated test ${i}/${j}`);await writeFile(file,bytes)
-    const roles=['source_high_quality','source_low_quality','source_primary'] as const
-    resources.create({resourceId:`resource_${i}_${j}`,assetId,role:roles[j]!,fileName:name,sourcePath:file,pathKey:file.toLowerCase(),mimeType:'image/jpeg',fileExt:'.jpeg',sizeBytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')})
-   }
-   intents.push({id:randomUUID(),assetId,revision,batchVerification:true,mediaFingerprint:mediaFingerprint(f.db.connection.prepare('SELECT * FROM resources WHERE asset_id=?').all(assetId))!})
-  }
-  await sync(queue,'phone',intents);assert.equal((await queue.approveMany(intents.map(item=>item.id))).approved,450)
-  const challenges=await queue.sync('phone',intents),confirmed=intents.map(item=>({...item,approval:challenges.find(row=>row.id===item.id)!.approval!}))
+  const intents=await generatedPhotos(f,450,3),confirmed=await confirmedBatch(queue,intents)
   await sync(queue,'phone',confirmed)
-  assert.deepEqual(calls.map(chunk=>chunk.length),[1000,350]);assert.equal(new Set(calls.flat()).size,1350);assert.equal(rescans,1)
+  assert.deepEqual(calls.map(chunk=>chunk.length),[300,300,300,300,150]);assert.equal(new Set(calls.flat()).size,1350);assert.equal(rescans,1)
+  for(const chunk of calls)assert.equal(new Set(chunk.map(file=>path.basename(file).split('-')[1])).size*3,chunk.length)
   const result=queue.list('phone');assert.equal(result.filter(row=>row.state==='recycled').length,449)
   assert.equal(result.filter(row=>row.state==='failed').length,1);assert.match(result.find(row=>row.state==='failed')!.message,/2\/3/)
   assert.ok(await readFile(path.join(f.hq,'fixture-334-0.jpeg')));assert.ok(await readFile(f.source))
   // Both result polling and replay preserve the tombstone, without another helper call.
   await sync(queue,'phone',confirmed);await sync(queue,'phone',intents.map(item=>({...item,resultAck:true})))
-  assert.equal(calls.length,2);assert.equal(queue.list().length,0)
+  assert.equal(calls.length,5);assert.equal(queue.list().length,0)
+ }finally{await queue.stop();await f.close()}
+})
+
+test('500 photos persist finished chunks, isolate the interrupted dispatch and require fresh confirmation for the rest',async()=>{
+ const f=await fixture(),backup=path.join(f.root,'checkpoint.db'),started=deferred(),hold=deferred()
+ let calls=0,replays=0
+ const queue=new DeletionQueue(f.db,()=>[f.hq],async()=>{},undefined,()=>100000,undefined,{
+  exportsFor:()=>[],recycleMany:async files=>{
+   calls++
+   if(calls===2||files.length>100){
+    await rename(files[0]!.path,files[0]!.path+'.recycled')
+    started.resolve();await hold.promise;throw Error('private helper failure')
+   }
+   for(const file of files)await rename(file.path,file.path+'.recycled')
+   return files.map(file=>({path:file.path,recycled:true}))
+  }
+ })
+ try{
+  const intents=await generatedPhotos(f,500,1),confirmed=await confirmedBatch(queue,intents)
+  await queue.sync('phone',confirmed);await Promise.race([started.promise,queue.idle()])
+  // Freeze the actual SQLite state at the failure boundary. Never terminate a user process.
+  f.db.connection.prepare('VACUUM INTO ?').run(backup)
+  const during=queue.list('phone')
+  assert.equal(during.filter(r=>r.state==='recycled').length,100)
+  assert.equal(during.filter(r=>r.state==='executing').length,100)
+  assert.equal(during.filter(r=>r.state==='queued').length,300)
+  await queue.sync('phone',[{...confirmed[499]!,cancel:true}])
+  hold.resolve();await queue.idle()
+  assert.equal(calls,2)
+  const finished=queue.list('phone')
+  assert.equal(finished.filter(r=>r.state==='failed').length,100)
+  assert.equal(finished.filter(r=>r.state==='pending').length,299)
+  assert.equal(finished.filter(r=>r.state==='cancelled').length,1)
+  assert.doesNotMatch(JSON.stringify(finished),/private helper failure|momo-organizer-/)
+  const db=new DatabaseManager(backup);db.initialize(fixtureSchema)
+  const restored=new DeletionQueue(db,()=>[f.hq],async()=>{},async()=>{replays++},()=>100000)
+  try{
+   const rows=await sync(restored,'phone',confirmed)
+   assert.equal(rows.filter(r=>r.state==='recycled').length,100)
+   assert.equal(rows.filter(r=>r.state==='failed'&&/中断.*回收站/.test(r.message)).length,100)
+   assert.equal(rows.filter(r=>r.state==='pending'&&!r.approval).length,300)
+   assert.equal(replays,0);assert.equal((await restored.approveMany([intents[0]!.id,intents[100]!.id])).approved,0)
+   assert.ok(await readFile(path.join(f.hq,'fixture-499-0.jpeg')))
+  }finally{
+   await restored.stop();db.close()
+   // Bun on Windows can keep SQLite statements alive after close() until GC.
+   // Release those references before the fixture removes its temporary snapshot.
+   ;(globalThis as {Bun?:{gc(full:boolean):void}}).Bun?.gc(true)
+  }
+ }finally{hold.resolve();await queue.stop();await f.close()}
+})
+
+test('400 photos recheck originals, associated copies and scope between chunks and retain local outcomes after phone receipts',async()=>{
+ const f=await fixture(),moved=new Set<string>(),file=(i:number,j:number)=>path.join(f.hq,`fixture-${i}-${j}.jpeg`)
+ let calls=0
+ const queue=new DeletionQueue(f.db,()=>[f.hq],async()=>{},undefined,()=>100000,undefined,{
+  exportsFor:()=>[],recycleMany:async files=>{
+   if(++calls===1){
+    await rename(file(101,0),file(101,0)+'.moved')
+    await writeFile(file(102,0),Buffer.alloc((await readFile(file(102,0))).length,7))
+    await link(file(103,0),path.join(f.root,'outside.jpeg'))
+   }
+   const result=[]
+   for(const entry of files){
+    if(entry.path===file(104,1)){result.push({path:entry.path,recycled:false,reason:'not_recycled'});continue}
+    await rename(entry.path,entry.path+'.recycled');moved.add(entry.path)
+    result.push({path:entry.path,recycled:true})
+   }
+   return result.reverse()
+  }
+ })
+ const server=createDesktopControlServer({deletions:queue,getStatus:()=>new DesktopStatusService(f.db).getStatus({host:'127.0.0.1',port:28080}),createPairingUri:()=>'',qrSvg:async()=>'<svg/>'})
+ await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve))
+ try{
+  const intents=await generatedPhotos(f,400,2),confirmed=await confirmedBatch(queue,intents)
+  const rows=await sync(queue,'phone',confirmed)
+  assert.equal(rows.filter(r=>r.state==='changed').length,3)
+  for(const i of [101,102,103])assert.ok(await readFile(file(i,1)))
+  assert.ok(await readFile(file(102,0)));assert.ok(await readFile(path.join(f.root,'outside.jpeg')))
+  assert.equal(moved.size,793);assert.equal(calls,4)
+  assert.equal(rows.filter(r=>r.state==='recycled').length,396)
+  assert.match(rows.find(r=>r.state==='failed')!.message,/1\/2/)
+  await queue.sync('phone',intents.map(item=>({...item,resultAck:true})))
+  const address=server.address();assert.ok(address&&typeof address==='object')
+  const url='http://127.0.0.1:'+address.port
+  const token=/name="nikkisync-desktop-token" content="([^"]+)"/.exec(await (await fetch(url)).text())![1]!
+  const local=async()=>((await (await fetch(url+'/api/organizer',{headers:{'X-NikkiSync-Desktop-Token':token}})).json()) as {items:{id:string;message:string}[]}).items
+  const results=await local();assert.equal(results.length,400)
+  assert.match(results.find(item=>item.id===intents[101]!.id)!.message,/fixture-101-0\.jpeg.*原位置缺失/)
+  assert.match(results.find(item=>item.id===intents[102]!.id)!.message,/fixture-102-1\.jpeg.*未提交/)
+  assert.ok(rows.every(row=>!row.message.includes('fixture-')))
+  const receipt=results.find(item=>item.id===intents[104]!.id)!.message
+  assert.match(receipt,/fixture-104-0\.jpeg.*已回收/);assert.match(receipt,/fixture-104-1\.jpeg.*未回收/);assert.doesNotMatch(receipt,/momo-organizer-/)
+  await queue.dismiss([intents[104]!.id]);await sync(queue,'phone',confirmed)
+  assert.equal((await local()).length,399);assert.equal(calls,4)
+ }finally{await new Promise<void>(r=>server.close(()=>r()));await queue.stop();await f.close()}
+})
+
+test('a failed queue write cannot dispatch a prefix of a signed batch',async()=>{
+ const f=await fixture()
+ try{
+  const intents=(await twoPhotos(f)).map(item=>({...item,batchVerification:true}))
+  const confirmed=await confirmedBatch(f.queue,intents)
+  f.db.connection.exec("CREATE TEMP TRIGGER refuse_second BEFORE UPDATE OF state ON organizer_deletions WHEN NEW.state='queued' AND (SELECT count(*) FROM organizer_deletions WHERE state='queued')>0 BEGIN SELECT RAISE(ABORT,'simulated write failure'); END")
+  await assert.rejects(f.queue.sync('phone',confirmed),/simulated write failure/)
+  await f.queue.idle()
+  assert.deepEqual(f.moved,[])
+  assert.ok(f.queue.list('phone').every(item=>item.state==='confirming'))
+ }finally{await f.close()}
+})
+
+test('failure persisting a helper result cannot strand its first entry or allow replay',async()=>{
+ const f=await fixture()
+ try{
+  const intents=(await twoPhotos(f)).map(item=>({...item,batchVerification:true}))
+  const confirmed=await confirmedBatch(f.queue,intents)
+  f.db.connection.exec("CREATE TEMP TRIGGER refuse_receipt BEFORE UPDATE OF state ON organizer_deletions WHEN NEW.state='recycled' BEGIN SELECT RAISE(ABORT,'simulated receipt failure'); END")
+  await sync(f.queue,'phone',confirmed)
+  assert.equal(f.moved.length,3)
+  assert.equal(f.queue.list('phone').filter(item=>item.state==='failed'&&item.message.includes('中断')).length,2)
+  assert.equal(f.queue.activity().active,0)
+  await sync(f.queue,'phone',confirmed)
+  assert.equal(f.moved.length,3)
+ }finally{await f.close()}
+})
+
+test('an incomplete receipt cannot infer success from a missing file or start the next chunk',async()=>{
+ const f=await fixture();let calls=0
+ const queue=new DeletionQueue(f.db,()=>[f.hq],async()=>{},undefined,()=>100000,undefined,{
+  exportsFor:()=>[],recycleMany:async files=>{
+   calls++
+   for(const file of files)await rename(file.path,file.path+'.recycled')
+   return files.slice(1).map(file=>({path:file.path,recycled:true}))
+  }
+ })
+ try{
+  const intents=await generatedPhotos(f,101,2),confirmed=await confirmedBatch(queue,intents)
+  await sync(queue,'phone',confirmed);await sync(queue,'phone',confirmed)
+  const rows=queue.desktopList()
+  assert.equal(calls,1)
+  assert.equal(rows.filter(row=>row.state==='recycled').length,99)
+  const partial=rows.find(row=>row.state==='failed')!
+  assert.match(partial.message,/1\/2/);assert.match(partial.message,/fixture-0-0\.jpeg.*结果待核对/)
+  assert.equal(rows.find(row=>row.id===intents[100]!.id)!.state,'pending')
+  assert.ok(await readFile(path.join(f.hq,'fixture-100-0.jpeg')))
+ }finally{await queue.stop();await f.close()}
+})
+
+test('restart isolates damaged and empty deletion plans without blocking or replaying other entries',async()=>{
+ const f=await fixture()
+ try{
+  const intents=(await twoPhotos(f)).map(item=>({...item,batchVerification:true}))
+  const confirmed=await confirmedBatch(f.queue,intents)
+  await f.queue.stop()
+  const broken=randomUUID(),empty=randomUUID()
+  const insert=f.db.connection.prepare("INSERT INTO organizer_deletions(id,device,asset_id,state,plan,message,lease) VALUES(?,'phone',?,?,?,'',100000)")
+  insert.run(broken,f.intent.assetId,'executing','{')
+  insert.run(empty,f.intent.assetId,'queued','{"files":[],"revision":0}')
+  const recovered=new DeletionQueue(f.db,()=>[f.hq],async()=>{},async file=>{f.moved.push(file.path)},()=>100000)
+  try{
+   await sync(recovered,'phone',confirmed)
+   const rows=recovered.desktopList()
+   assert.equal(rows.filter(row=>row.state==='pending').length,2)
+   for(const id of [broken,empty]){
+    const item=rows.find(row=>row.id===id)!
+    assert.equal(item.state,'failed');assert.equal(item.count,0);assert.match(item.message,/记录不完整/)
+    await assert.rejects(recovered.decide(id,true),/not_pending/)
+   }
+   assert.deepEqual(f.moved,[])
+  }finally{await recovered.stop()}
+ }finally{await f.close()}
+})
+
+test('repeated single approval cannot rotate the outstanding mobile challenge',async()=>{
+ const f=await fixture()
+ try{
+  await sync(f.queue,'phone',[f.intent]);await f.queue.decide(f.intent.id,true)
+  const challenge=f.queue.list('phone')[0]!.approval!
+  await f.queue.decide(f.intent.id,true)
+  assert.equal(f.queue.list('phone')[0]!.approval,challenge)
+  await sync(f.queue,'phone',[{...f.intent,approval:challenge}])
+  await sync(f.queue,'phone',[{...f.intent,approval:challenge}])
+  assert.equal(f.moved.length,2)
+ }finally{await f.close()}
+})
+
+test('legacy helper success while the path still exists is uncertain and stops associated files',async()=>{
+ const f=await fixture();let calls=0
+ const queue=new DeletionQueue(f.db,()=>f.scanner.getScanRoots(),async()=>{},async()=>{calls++},()=>100000)
+ try{
+  await sync(queue,'phone',[f.intent]);await queue.decide(f.intent.id,true)
+  const approval=queue.list('phone')[0]!.approval!
+  const result=await sync(queue,'phone',[{...f.intent,approval}])
+  assert.equal(result[0]!.state,'failed');assert.match(result[0]!.message,/0\/2.*回收站/)
+  assert.equal(calls,1);assert.ok(await readFile(f.source));assert.ok(await readFile(f.copy))
  }finally{await queue.stop();await f.close()}
 })
 
@@ -199,6 +407,31 @@ test('hard-link names outside the scan scope are disclosed and preserved',async(
   await queue.approveMany([intent.id]);const approval=(await queue.sync('phone',[intent]))[0]!.approval!
   await sync(queue,'phone',[{...intent,approval}]);assert.equal(queue.list()[0]?.state,'recycled')
   assert.deepEqual(await readFile(f.source+'.recycled'),await readFile(outside));assert.equal(f.moved.length,0)
+ }finally{await queue.stop();await f.close()}
+})
+
+test('a new hard link while checking a later photo excludes the earlier photo before native dispatch',async()=>{
+ const f=await fixture(),submitted:string[]=[]
+ const second=path.join(f.hq,'second.jpeg'),alias=path.join(f.hq,'second-alias.jpeg'),outside=path.join(f.root,'new-link.jpeg')
+ let armed=false
+ const queue=new DeletionQueue(f.db,()=>f.scanner.getScanRoots(),async()=>{},undefined,()=>100000,undefined,{
+  exportsFor:()=>[],hardLinksFor:async()=>{
+   if(armed){armed=false;await link(f.source,outside)}
+   return [second,alias]
+  },recycleMany:async files=>{
+   submitted.push(...files.map(file=>file.path))
+   return files.map(file=>({path:file.path,recycled:false}))
+  }
+ })
+ try{
+  const intents=(await twoPhotos(f)).map(item=>({...item,batchVerification:true}))
+  await link(second,alias)
+  const confirmed=await confirmedBatch(queue,intents)
+  armed=true
+  const rows=await sync(queue,'phone',confirmed)
+  assert.deepEqual(new Set(submitted),new Set([second,alias]))
+  assert.equal(rows.find(row=>row.id===f.intent.id)!.state,'changed')
+  assert.deepEqual(await readFile(f.source),await readFile(outside))
  }finally{await queue.stop();await f.close()}
 })
 

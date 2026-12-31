@@ -20,18 +20,26 @@ function Get-AdapterKind([string]$Name, [string]$Description, [string]$Interface
 function ConvertTo-SafeStatus([string]$Json) {
     try {
         $data = ConvertFrom-Json $Json
-        if ($data.service -ne 'ready' -or -not (Test-Ipv4 ([string]$data.host))) { return $null }
+        $offline = $data.lanAvailable -is [bool] -and -not $data.lanAvailable -and $data.host -ceq ''
+        if ($data.service -ne 'ready' -or (-not $offline -and -not (Test-Ipv4 ([string]$data.host)))) { return $null }
         $port = 0
         if (-not [int]::TryParse([string]$data.port, [ref]$port) -or $port -lt 1 -or $port -gt 65535) { return $null }
         $status = @{Host=[string]$data.host; Port=$port}
+        if ($offline) { $status.LanAvailable=$false }
+        if ($data.miniProgramState -is [string] -and $data.miniProgramState -cin @('idle','starting','waiting','connected','disconnected','closed','expired','error')) {
+            $status.MiniProgramState=$data.miniProgramState
+        }
         $miniPort = if ($port -eq 28081) { 28082 } else { 28081 }
         if ($data.miniProgramPort -eq $miniPort) { $status.MiniProgramPort = $miniPort }
         if ($data.miniProgramPort -eq $port) {
             $status.MiniProgramPort = $port
             $routed = 0L
-            if ([long]::TryParse([string]$data.miniProgramTcpConnections, [ref]$routed) -and $routed -ge 0) {
+            if ([long]::TryParse([string]$data.miniProgramTcpConnections, [ref]$routed) -and $routed -ge 0 -and $routed -le 999999) {
                 $status.MiniProgramTcpConnections = $routed
             }
+        }
+        if (-not $offline -and $status.MiniProgramPort -and $data.miniProgramAddressMatch -is [bool]) {
+            $status.MiniProgramAddressMatch=$data.miniProgramAddressMatch
         }
         return $status
     } catch { return $null }
@@ -82,14 +90,13 @@ function Get-AdapterSnapshot {
         try {
             $properties = $adapter.GetIPProperties()
             $addresses = @($properties.UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork -and $_.Address.ToString() -notmatch '^127\.' } | ForEach-Object {
-                @{Address=$_.Address.ToString(); Mask=$_.IPv4Mask.ToString()}
+                @{Address=$_.Address.ToString()}
             })
             if ($addresses.Count -eq 0) { continue }
-            $gateways = @($properties.GatewayAddresses | Where-Object { $_.Address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork } | ForEach-Object { $_.Address.ToString() })
             $profile='Unknown'
             if ($adapter.OperationalStatus.ToString() -ne 'Up') { $profile='NotConnected' }
             else { try { $interfaceIndex=$properties.GetIPv4Properties().Index; if ($profileMap.ContainsKey($interfaceIndex)) { $profile=$profileMap[$interfaceIndex] } } catch { } }
-            @{Kind=(Get-AdapterKind $adapter.Name $adapter.Description $adapter.NetworkInterfaceType.ToString()); State=$adapter.OperationalStatus.ToString(); Addresses=$addresses; Gateways=$gateways; FirewallProfile=$profile}
+            @{Kind=(Get-AdapterKind $adapter.Name $adapter.Description $adapter.NetworkInterfaceType.ToString()); State=$adapter.OperationalStatus.ToString(); Addresses=$addresses; FirewallProfile=$profile}
         } catch { }
     }
 }
@@ -362,7 +369,7 @@ function Format-WeChatListenerReport($Snapshot) {
         return
     }
     foreach ($entry in $Snapshot.Ports) {
-        '  Candidate listener: ' + (@($entry.Addresses | ForEach-Object { "${_}:$($entry.Port)" }) -join ', ')
+        '  Candidate listener: TCP ' + [int]$entry.Port
         if (-not $entry.Firewall.Available -or -not $entry.Firewall.OwnerKnown) {
             '    Firewall or listener program unavailable.'
             continue
@@ -380,31 +387,44 @@ function Format-WeChatListenerReport($Snapshot) {
 
 function Format-ConnectionReport($Snapshot) {
     $lines = New-Object 'Collections.Generic.List[string]'
-    $lines.Add('MomoCamera connection diagnostic report v5')
-    $lines.Add('Time: ' + $Snapshot.Timestamp)
-    $lines.Add('OS version: ' + $Snapshot.System)
-    $lines.Add('Running assistant versions: ' + (@($Snapshot.Versions) -join ', '))
+    $lines.Add('MomoCamera connection diagnostic report v6')
+    if ($Snapshot.Timestamp -cmatch '^[0-9-]{10} [0-9:]{8} [-+][0-9:]{5}$') { $lines.Add('Time: ' + $Snapshot.Timestamp) }
+    if ($Snapshot.System -cmatch '\A[0-9]{1,6}(\.[0-9]{1,6}){2}\z') { $lines.Add('OS version: ' + $Snapshot.System) }
+    $versions=@($Snapshot.Versions | Where-Object { $_ -cmatch '\A[0-9]{1,4}(\.[0-9]{1,4}){2}\z' } | Select-Object -First 8)
+    if ($versions.Count) { $lines.Add('Running assistant versions: ' + ($versions -join ', ')) }
     if ($null -ne $Snapshot.Status) {
         $lines.Add('Desktop status: ready')
-        $lines.Add('Advertised QR endpoint: ' + $Snapshot.Status.Host + ':' + $Snapshot.Status.Port)
+        if ($Snapshot.Status.LanAvailable -eq $false) { $lines.Add('LAN address: unavailable') }
+        $lines.Add('App port: TCP ' + [int]$Snapshot.Status.Port)
+        if ($Snapshot.Status.MiniProgramPort) { $lines.Add('Mini Program port: TCP ' + [int]$Snapshot.Status.MiniProgramPort) }
+        if ($Snapshot.Status.MiniProgramState -cin @('idle','starting','waiting','connected','disconnected','closed','expired','error')) {
+            $lines.Add('  Mini Program session: ' + $Snapshot.Status.MiniProgramState)
+        }
+        if ($Snapshot.Status.MiniProgramAddressMatch -is [bool]) {
+            $match=if ($Snapshot.Status.MiniProgramAddressMatch) { 'yes' } else { 'no' }
+            $lines.Add('  Current address in Mini Program QR: ' + $match)
+        }
     } else { $lines.Add('Desktop status: unavailable (open the desktop assistant first)') }
     $lines.Add('')
     $lines.Add('Computer IPv4 adapters (names, MACs and Wi-Fi names are omitted):')
     $index = 0
     foreach ($adapter in @($Snapshot.Adapters)) {
         $index++
-        $lines.Add('  Adapter #' + $index + ': ' + $adapter.Kind + ', ' + $adapter.State)
+        $kind=if ($adapter.Kind -cin @('Wi-Fi','Ethernet','virtual/tunnel-like','other')) { $adapter.Kind } else { 'other' }
+        $state=if ($adapter.State -ceq 'Up') { 'Up' } else { 'NotConnected' }
+        $lines.Add('  Adapter #' + $index + ': ' + $kind + ', ' + $state)
         $lines.Add('    Windows network profile: ' + (ConvertTo-SafeProfile ([string]$adapter.FirewallProfile)))
-        foreach ($ip in @($adapter.Addresses)) { $lines.Add('    IPv4: ' + $ip.Address + ' / mask: ' + $ip.Mask) }
-        $lines.Add('    Gateways: ' + (@($adapter.Gateways) -join ', '))
+        if ($Snapshot.Status.Host) {
+            $matched=if (@($adapter.Addresses | Where-Object { $_.Address -eq $Snapshot.Status.Host }).Count) { 'yes' } else { 'no' }
+            $lines.Add('    Advertised address on adapter: ' + $matched)
+        }
     }
     $lines.Add('')
-    $lines.Add('Sync TCP listeners: ' + (@($Snapshot.Listeners) -join ', '))
-    $lines.Add('Local TCP checks (from this computer only):')
-    foreach ($check in @($Snapshot.Checks)) {
-        $result = 'FAILED'; if ($check.Success) { $result = 'OK' }
-        $lines.Add('  ' + $check.Address + ': ' + $result)
-    }
+    $listenerCount=if ($Snapshot.ListenerReadFailed) { 'unknown' } else { @($Snapshot.Listeners).Count }
+    $lines.Add('Sync TCP listener count: ' + $listenerCount)
+    $good=@($Snapshot.Checks | Where-Object { $_.Success }).Count
+    $bad=@($Snapshot.Checks | Where-Object { -not $_.Success }).Count
+    $lines.Add('Local TCP checks: OK=' + $good + ', failed=' + $bad)
     $lines.Add('')
     if ($null -eq $Snapshot.Firewall -or -not $Snapshot.Firewall.Available) {
         $lines.Add('Windows firewall: unavailable (not evidence that the firewall is disabled)')
@@ -452,8 +472,8 @@ if ($LibraryOnly) { return }
 $status = Get-DesktopStatus
 $syncPort = 28080; if ($null -ne $status) { $syncPort = $status.Port }
 $adapters = @(Get-AdapterSnapshot | Select-Object -First 24)
-$listeners = @()
-try { $listeners = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $_.Port -eq $syncPort } | ForEach-Object { $_.ToString() } | Sort-Object -Unique) } catch { }
+$listeners = @(); $listenerReadFailed = $false
+try { $listeners = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $_.Port -eq $syncPort } | ForEach-Object { $_.ToString() } | Sort-Object -Unique) } catch { $listenerReadFailed = $true }
 $checks = @()
 foreach ($adapter in @($adapters | Where-Object { $_.State -eq 'Up' })) {
     foreach ($ip in @($adapter.Addresses)) {
@@ -475,17 +495,17 @@ if ($null -ne $status -and $status.MiniProgramPort -eq $syncPort) {
             $port = [int]$group.Name
             @{
                 Port=$port
-                Addresses=@($group.Group | Select-Object -ExpandProperty Address -Unique)
                 Firewall=(Get-FirewallSnapshot $port $backendPaths)
             }
         })
     }
 }
-$snapshot = @{Timestamp=[DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz'); System=[Environment]::OSVersion.Version.ToString(); Versions=@(Get-AssistantVersions); Status=$status; Adapters=$adapters; Listeners=$listeners; Checks=$checks; Firewall=(Get-FirewallSnapshot $syncPort $programPaths);WeChat=$wechat}
+$snapshot = @{Timestamp=[DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz'); System=[Environment]::OSVersion.Version.ToString(3); Versions=@(Get-AssistantVersions); Status=$status; Adapters=$adapters; Listeners=$listeners; Checks=$checks; Firewall=(Get-FirewallSnapshot $syncPort $programPaths);WeChat=$wechat}
+$snapshot.ListenerReadFailed=$listenerReadFailed
 $report = Format-ConnectionReport $snapshot
 $destination = Join-Path $OutputDirectory ('ConnectionReport-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.txt')
 try {
     [IO.File]::WriteAllText($destination, $report, (New-Object Text.UTF8Encoding($true)))
     Write-Host ('Report saved: ' + [IO.Path]::GetFileName($destination))
-    Write-Host 'Send this .txt file to the app developer, together with the phone Wi-Fi IP screenshot.'
+    Write-Host 'Review the text before sharing. Include only the error code and connection type. Do not share the QR or IP.'
 } catch { Write-Host 'Could not save the report. Extract this folder to Desktop and try again.'; exit 1 }

@@ -157,6 +157,46 @@ test('desktop remote controls require a local page token, select resources, repo
   } finally { await new Promise<void>((resolve) => server.close(() => resolve())) }
 })
 
+test('optional WeChat session health is an enum, never a copy of the QR or an arbitrary status',()=>{
+  const db=new DatabaseManager(':memory:');db.initialize()
+  try{
+    const service=new DesktopStatusService(db)
+    const detail={host:'192.168.1.8',port:28080,miniProgramPort:28080,miniProgramState:'waiting' as const,qr:'private-key'}
+    const status=service.getStatus(detail)
+    assert.match(JSON.stringify(status),/"miniProgramState":"waiting"/)
+    assert.doesNotMatch(JSON.stringify(status),/private-key/)
+    const bad={...detail,miniProgramState:'private-error' as 'waiting'}
+    assert.doesNotMatch(JSON.stringify(service.getStatus(bad)),/private-error|miniProgramState/)
+  }finally{db.close()}
+})
+
+test('a transient loss of LAN keeps the local dashboard available and cannot mint an empty-address QR',async()=>{
+  const db=new DatabaseManager(':memory:');db.initialize()
+  const status=new DesktopStatusService(db)
+  let host='',calls=0
+  const server=createDesktopControlServer({
+    getStatus:()=>status.getStatus({host,port:28080,miniProgramPort:28080,miniProgramState:'waiting',miniProgramAddressMatch:false}),
+    createPairingUri:()=>{calls++;return 'fixture'},qrSvg:async()=>'<svg/>'
+  })
+  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve))
+  try{
+    const address=server.address();assert.ok(address&&typeof address==='object')
+    const base='http://127.0.0.1:'+address.port
+    const local=await(await fetch(base+'/api/status')).json() as {lanAvailable?:boolean}
+    assert.equal(local.lanAvailable,false)
+    assert.equal((await fetch(base)).status,200)
+    assert.equal((await fetch(base+'/api/pairing',{method:'POST'})).status,503)
+    assert.equal(calls,0)
+    host='10.0.0.7'
+    const online=await(await fetch(base+'/api/status')).json() as {miniProgramAddressMatch?:boolean}
+    assert.equal(online.miniProgramAddressMatch,false)
+    const response=await fetch(base+'/api/pairing',{method:'POST'})
+    assert.equal(response.status,200)
+    assert.deepEqual(await response.json(),{service:'ready',host,port:28080,miniProgramPort:28080,assets:0,pairedDevices:0,firstRun:true,qrSvg:'<svg/>'})
+    assert.equal(calls,1)
+  }finally{await new Promise<void>(r=>server.close(()=>r()));db.close()}
+})
+
 test('desktop status counts current assets without loading library rows or large parameters', () => {
   const database = new DatabaseManager(':memory:'); database.initialize()
   const assets = new AssetRepository(database), service = new DesktopStatusService(database)

@@ -1,5 +1,5 @@
 import {createHash,randomUUID} from 'node:crypto'
-import {createReadStream} from 'node:fs'
+import {createReadStream,type Stats} from 'node:fs'
 import {lstat,realpath,readdir} from 'node:fs/promises'
 import path from 'node:path'
 import {execFile} from 'node:child_process'
@@ -9,10 +9,11 @@ import {jpegImageLength} from '../scanner/JpegImageBoundary.js'
 import {isNativePhotoSource} from '../scanner/NativePhotoLayout.js'
 import {mediaFingerprint} from '../server/MediaFingerprint.js'
 import {hardLinksFor as nativeHardLinksFor,recycleMany as nativeRecycleMany} from './NativeMediaOperations.js'
+import {absent,describeFiles,dispatchGroups,reconcileResults,validationFailure,type FileOutcome} from './DeletionProgress.js'
 
 export type FilePlan={path:string;sha256:string;size:number}
 type HardLinkGroup={paths:string[];inScope:string[]}
-type Plan={files:FilePlan[];revision:number;mediaFingerprint?:string;batchVerification?:boolean;hardLinks?:HardLinkGroup[]}
+type Plan={files:FilePlan[];revision:number;mediaFingerprint?:string;batchVerification?:boolean;hardLinks?:HardLinkGroup[];outcomes?:FileOutcome[]}
 export type FileResult={path:string;recycled:boolean;reason?:string}
 export interface DeletionQueueOptions {
   exportsFor?:(source:string)=>FilePlan[]
@@ -22,15 +23,28 @@ export interface DeletionQueueOptions {
 }
 type Work={kind:'prepare'|'execute';approval?:string}
 type CatalogEntry={path:string;size:number;imageHash:string}
-type Batch={catalog?:Promise<CatalogEntry[]>;recycled:Map<string,FilePlan>}
+type Batch={catalog?:Promise<CatalogEntry[]>;recycled:Map<string,FilePlan>;attempted:Set<string>}
 export type DeleteIntent={id:string;assetId:string;revision:number;cancel?:boolean;approval?:string;mediaFingerprint?:string;batchVerification?:boolean;resultAck?:boolean}
 type Row={id:string;device:string;asset_id:string;state:string;plan:string;message:string;lease:number;approval:string;dismissed:number}
 const wechatSessionEnded = '小程序连接已结束'
+const damagedPlan = '上次处理记录不完整，请核对原位置和回收站，不会自动重试'
+function readPlan(raw:string):Plan|undefined{
+  try{
+    const plan=JSON.parse(raw) as Plan
+    if(!Number.isSafeInteger(plan.revision)||plan.revision<0||!Array.isArray(plan.files)||plan.files.length>100)return
+    if(plan.files.some(file=>!path.isAbsolute(file.path)||!Number.isSafeInteger(file.size)||file.size<0||!/^[a-f0-9]{64}$/.test(file.sha256)))return
+    if(plan.hardLinks!==undefined&&(!Array.isArray(plan.hardLinks)||plan.hardLinks.some(group=>
+      ![group.paths,group.inScope].every(paths=>Array.isArray(paths)&&paths.length>0&&paths.length<=100&&paths.every(p=>path.isAbsolute(p))))))return
+    if(plan.outcomes!==undefined&&(!Array.isArray(plan.outcomes)||plan.outcomes.length!==plan.files.length))return
+    return plan
+  }catch{return}
+}
 const within=(file:string,root:string)=>{const rel=path.relative(root,file);return rel!==''&&!rel.startsWith('..'+path.sep)&&rel!=='..'&&!path.isAbsolute(rel)}
 async function hash(file:string,end?:number):Promise<string>{const digest=createHash('sha256');for await(const bytes of createReadStream(file,end===undefined?{}:{end:end-1}))digest.update(bytes);return digest.digest('hex')}
 function planFailure(error:unknown,fallback:string):string{
   const code=error instanceof Error?((error as NodeJS.ErrnoException).code??error.message):''
   switch(code){
+    case 'attempted':return '本次处理已尝试回收同一关联文件，请核对原位置和回收站，未重复提交'
     case 'hard_link':return '无法核对照片的硬链接位置，原文件保留；请检查文件访问权限后重试'
     case 'hard_link_changed':return '照片的硬链接位置已变化，未执行删除；请重新选择'
     case 'link':return '照片或目录使用了路径链接，暂不支持安全回收；原文件保留，请在电脑原位置处理'
@@ -61,10 +75,22 @@ export class DeletionQueue {
     if(!db.connection.prepare('PRAGMA table_info(organizer_deletions)').all().some(row=>row.name==='approval'))db.connection.exec("ALTER TABLE organizer_deletions ADD COLUMN approval TEXT NOT NULL DEFAULT ''")
     if(!db.connection.prepare('PRAGMA table_info(organizer_deletions)').all().some(row=>row.name==='dismissed'))db.connection.exec('ALTER TABLE organizer_deletions ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0')
     // A process interruption may have recycled a subset. Never replay an uncertain deletion automatically.
-    db.connection.prepare("UPDATE organizer_deletions SET state='failed',message='上次处理被中断，请检查回收站后重新选择',lease=0 WHERE state='executing'").run()
-    db.connection.prepare("UPDATE organizer_deletions SET state='pending',approval='',message='电脑重启，请重新确认',lease=0 WHERE state IN ('confirming','queued','checking')").run()
-    db.connection.prepare("UPDATE organizer_deletions SET lease=0 WHERE state='preparing'").run()
-    db.connection.prepare("UPDATE organizer_deletions SET state='cancelled',approval='',lease=0,message=? WHERE device LIKE 'wechat:%' AND state IN ('preparing','pending','confirming','queued','checking')").run(wechatSessionEnded+'，请重新选择')
+    this.db.transaction(()=>{
+      const fail=db.connection.prepare("UPDATE organizer_deletions SET state='failed',message=?,approval='',lease=0 WHERE id=?")
+      for(const row of db.connection.prepare("SELECT id,state,plan FROM organizer_deletions WHERE state IN ('preparing','pending','confirming','queued','checking','executing')").all() as Row[]){
+        const plan=readPlan(row.plan)
+        if(!plan||(!plan.files.length&&row.state!=='preparing')||(plan.outcomes&&row.state!=='executing')){
+          fail.run(damagedPlan,row.id)
+        }else if(row.state==='executing'){
+          const done=plan.outcomes?.filter(value=>value==='recycled').length??0
+          const count=plan.outcomes?`，已确认回收 ${done}/${plan.files.length} 个文件`:''
+          fail.run('上次处理被中断'+count+'，请检查原位置和回收站，不会自动重试',row.id)
+        }
+      }
+      db.connection.prepare("UPDATE organizer_deletions SET state='pending',approval='',message='电脑重启，请重新确认',lease=0 WHERE state IN ('confirming','queued','checking')").run()
+      db.connection.prepare("UPDATE organizer_deletions SET lease=0 WHERE state IN ('preparing','pending')").run()
+      db.connection.prepare("UPDATE organizer_deletions SET state='cancelled',approval='',lease=0,message=? WHERE device LIKE 'wechat:%' AND state IN ('preparing','pending','confirming','queued','checking')").run(wechatSessionEnded+'，请重新选择')
+    })
   }
   private lock<T>(work:()=>Promise<T>):Promise<T>{const next=this.serial.then(work);this.serial=next.catch(()=>{});return next}
   activity(){return {...this.metrics,queued:this.jobs.size,active:this.inFlight.size}}
@@ -78,22 +104,32 @@ export class DeletionQueue {
   }
   private wake(){
     if(this.closing||this.worker||!this.jobs.size)return
-    this.worker=new Promise<void>(resolve=>setImmediate(resolve)).then(()=>this.drain()).catch(()=>{
+    this.worker=new Promise<void>(resolve=>setImmediate(resolve)).then(()=>this.drain()).catch(async()=>{
       this.metrics.failedBatches++
-      for(const id of this.inFlight)try{const row=this.row(id);if(row&&['preparing','checking','executing'].includes(row.state))this.finish(id,'failed','处理被中断，请检查回收站；不会自动重试删除')}catch{}
+      // The result transaction itself may have failed. Keep every dispatched
+      // row in review and invalidate approval on all work not yet submitted.
+      const interrupted=new Set([...this.inFlight,...this.jobs.keys()])
+      this.jobs.clear()
+      for(const id of interrupted)try{
+        const row=this.row(id)
+        if(row?.state==='executing')this.finish(id,'failed','处理被中断，请检查原位置和回收站，不会自动重试删除')
+        else if(row?.state==='queued'||row?.state==='checking'){
+          this.db.connection.prepare("UPDATE organizer_deletions SET state='pending',approval='',lease=0,message='处理被中断，此项未提交，请重新确认' WHERE id=?").run(id)
+        }
+      }catch{/* If the database is still unavailable, startup rechecks the persisted state. */}
+      if(this.needsRescan){this.needsRescan=false;await this.rescan().catch(()=>{})}
     }).finally(()=>{this.inFlight.clear();this.worker=undefined;this.wake()})
   }
   private async drain(){
     await this.batchFiles(async()=>{
-    while(this.jobs.size&&!this.closing){
-      const work=[...this.jobs];this.jobs.clear();for(const [id] of work)this.inFlight.add(id)
-      // One exact-image catalogue for the whole pass, rather than a complete album read for every photo.
-      const batch:Batch={recycled:new Map()}
-      const completedGroups=new Set<string>()
-      for(const [id,job] of work){
-        if(this.closing)break
-        try{
-          const row=this.row(id);if(!row)continue
+      while(this.jobs.size&&!this.closing){
+        const work=[...this.jobs];this.jobs.clear();for(const [id] of work)this.inFlight.add(id)
+        // One exact-image catalogue for the whole pass, rather than a complete album read for every photo.
+        const batch:Batch={recycled:new Map(),attempted:new Set()}
+        const completedGroups=new Set<string>()
+        for(const [id,job] of work){
+          if(this.closing)break
+          const row=this.row(id);if(!row){this.inFlight.delete(id);continue}
           if(job.kind==='prepare'&&row.state==='preparing'){
             try{
               const requested=JSON.parse(row.plan) as Plan
@@ -111,16 +147,17 @@ export class DeletionQueue {
               }
             }else await this.execute(row,batch)
           }
-        }finally{this.inFlight.delete(id)}
+          this.inFlight.delete(id)
+        }
+        if(this.needsRescan&&!this.jobs.size){this.needsRescan=false;await this.rescan().catch(()=>{})}
       }
-      if(this.needsRescan&&!this.jobs.size){this.needsRescan=false;await this.rescan().catch(()=>{})}
-    }
     })
   }
   async preview(id:string){
     const row=this.db.connection.prepare('SELECT plan FROM organizer_deletions WHERE id=?').get(id) as {plan:string}|undefined
     if(!row)return undefined
-    const plan=JSON.parse(row.plan) as Plan
+    const plan=readPlan(row.plan)
+    if(!plan)return undefined
     const file=[...plan.files].sort((a,b)=>a.size-b.size).find(item=>/\.(jpe?g|png|webp)$/i.test(item.path)&&item.size<=256*1024*1024)
     if(!file)return undefined
     if(!this.options.preview){try{await this.checkFile(file,this.isPlannedHardLink(file,plan));return file.size<=32*1024*1024?file:undefined}catch{return undefined}}
@@ -139,14 +176,20 @@ export class DeletionQueue {
     }
     try{return {bytes:await entry.promise,mimeType:'image/jpeg' as const}}catch{return undefined}
   }
-  list(device?:string,requested?:Set<string>){
+  // Existing non-zero dismissal values remain terminal for older clients. A phone
+  // receipt (2) stops retransmission without clearing the local review (1).
+  desktopList(){return this.list(undefined,undefined,true)}
+  list(device?:string,requested?:Set<string>,desktop=false){
     const active="state IN ('preparing','pending','confirming','queued','checking','executing')"
     const rows=device?(requested?this.db.connection.prepare(`SELECT * FROM organizer_deletions WHERE device=? AND (${active}${requested.size?' OR id IN ('+[...requested].map(()=>'?').join(',')+')':''})`).all(device,...requested):this.db.connection.prepare('SELECT * FROM organizer_deletions WHERE device=?').all(device)):
+      desktop?this.db.connection.prepare(`SELECT * FROM organizer_deletions WHERE ${active} OR id IN
+        (SELECT id FROM organizer_deletions WHERE dismissed IN (0,2) AND NOT (${active}) ORDER BY rowid DESC LIMIT 500) ORDER BY rowid`).all():
       this.db.connection.prepare(`SELECT * FROM organizer_deletions WHERE dismissed=0 AND (${active} OR id IN (SELECT id FROM organizer_deletions WHERE dismissed=0 ORDER BY rowid DESC LIMIT 50))`).all()
     return rows.map(raw=>{
-    const row=raw as Row;const plan=JSON.parse(row.plan) as Plan
+    const row=raw as Row;const plan:Plan=readPlan(row.plan)??{files:[],revision:0}
     const sessionCancelled=!device&&row.state==='cancelled'&&row.device.startsWith('wechat:')&&row.message.startsWith(wechatSessionEnded)
-    return {id:row.id,assetId:row.asset_id,state:row.state,message:row.message,online:row.lease>this.clock()-45_000,resultAcknowledged:!!row.dismissed,batchVerified:row.approval.startsWith('authorized:'),batchVerification:!!plan.batchVerification,previewVersion:plan.mediaFingerprint??createHash('sha256').update(JSON.stringify(plan.files)).digest('hex'),...(device&&row.state==='confirming'?{approval:row.approval}:{}),...(sessionCancelled?{sessionCancelled:true}:{}),
+    const detail=desktop&&['failed','changed'].includes(row.state)?describeFiles(plan.files,plan.outcomes):''
+    return {id:row.id,assetId:row.asset_id,state:row.state,message:row.message+detail,online:row.lease>this.clock()-45_000,resultAcknowledged:!!row.dismissed,batchVerified:row.approval.startsWith('authorized:'),batchVerification:!!plan.batchVerification,previewVersion:plan.mediaFingerprint??createHash('sha256').update(JSON.stringify(plan.files)).digest('hex'),...(device&&row.state==='confirming'?{approval:row.approval}:{}),...(sessionCancelled?{sessionCancelled:true}:{}),
       files:plan.files.map(file=>({name:path.basename(file.path),size:file.size,...(!device?{folder:path.basename(path.dirname(file.path)),...(this.isPlannedHardLink(file,plan)?{hardLink:true,location:file.path}:{})}:{})})),count:plan.files.length,
       ...(!device&&plan.hardLinks?.length?{hardLinkCount:plan.hardLinks.reduce((sum,group)=>sum+group.inScope.length,0),hardLinksOutside:plan.hardLinks.reduce((sum,group)=>sum+group.paths.length-group.inScope.length,0)}:{})}
   })}
@@ -167,33 +210,39 @@ export class DeletionQueue {
     const activeCount=this.db.connection.prepare("SELECT count(*) AS n FROM organizer_deletions WHERE device=? AND state IN ('preparing','pending','confirming','queued','checking','executing')").get(device) as {n:number}
     const additions=intents.filter(item=>!existing.has(item.id)&&!item.cancel&&!item.resultAck).length
     if(activeCount.n+additions>500)throw new Error('queue_full')
-    const approvals=new Set<string>()
-    for(const item of intents){
-      const row=existing.get(item.id)
-      if(row){
-        if(item.resultAck&&['changed','failed','recycled','cancelled','rejected'].includes(row.state))this.db.connection.prepare('UPDATE organizer_deletions SET dismissed=1 WHERE id=?').run(item.id)
-        if(!item.cancel&&!row.approval.startsWith('authorized:')&&['confirming','queued','checking'].includes(row.state)&&row.lease<received-60_000){
-          this.db.connection.prepare("UPDATE organizer_deletions SET state='pending',approval='',message='手机连接已中断，请重新确认' WHERE id=?").run(item.id);this.jobs.delete(item.id)
-        }else if(!item.cancel&&row.state==='confirming'&&item.approval===row.approval&&row.approval){
-          if(row.approval.startsWith('batch:'))approvals.add(row.approval)
-          else{this.finish(item.id,'queued','手机已核对，正在排队处理');this.enqueue(item.id,{kind:'execute',approval:row.approval})}
-        }else if(!item.cancel&&row.state==='preparing')this.enqueue(item.id,{kind:'prepare'})
-        continue
+    // Do not start the worker until all rows in this signed request commit.
+    // An aborted write must never authorize a prefix of the batch.
+    const execute=new Map<string,string>(),paused=new Set<string>()
+    this.db.transaction(()=>{
+      const approvals=new Set<string>()
+      for(const item of intents){
+        const row=existing.get(item.id)
+        if(row){
+          if(item.resultAck&&['changed','failed','recycled','cancelled','rejected'].includes(row.state))this.db.connection.prepare('UPDATE organizer_deletions SET dismissed=2 WHERE id=? AND dismissed=0').run(item.id)
+          if(!item.cancel&&!row.approval.startsWith('authorized:')&&['confirming','queued','checking'].includes(row.state)&&row.lease<received-60_000){
+            this.db.connection.prepare("UPDATE organizer_deletions SET state='pending',approval='',message='手机连接已中断，请重新确认' WHERE id=?").run(item.id);paused.add(item.id)
+          }else if(!item.cancel&&row.state==='confirming'&&item.approval===row.approval&&row.approval){
+            if(row.approval.startsWith('batch:'))approvals.add(row.approval)
+            else{this.finish(item.id,'queued','手机已核对，正在排队处理');execute.set(item.id,row.approval)}
+          }
+          continue
+        }
+        if(item.resultAck)continue
+        const files=item.cancel?[]:this.reads.listResources(item.assetId).filter(resource=>/^source_/.test(String(resource.role))&&/\.(jpe?g|png|webp|mp4)$/i.test(String(resource.source_path))).map(resource=>({path:String(resource.source_path),sha256:String(resource.sha256),size:Number(resource.size_bytes)}))
+        this.db.connection.prepare('INSERT INTO organizer_deletions(id,device,asset_id,state,plan,message,lease) VALUES(?,?,?,?,?,?,?)').run(item.id,device,item.assetId,item.cancel?'cancelled':'preparing',JSON.stringify({files,revision:item.revision,...(item.mediaFingerprint?{mediaFingerprint:item.mediaFingerprint}:{}),...(item.batchVerification?{batchVerification:true}:{})}),item.cancel?'手机已取消':'正在核对关联文件',received)
       }
-      if(item.resultAck)continue
-      const files=item.cancel?[]:this.reads.listResources(item.assetId).filter(resource=>/^source_/.test(String(resource.role))&&/\.(jpe?g|png|webp|mp4)$/i.test(String(resource.source_path))).map(resource=>({path:String(resource.source_path),sha256:String(resource.sha256),size:Number(resource.size_bytes)}))
-      this.db.connection.prepare('INSERT INTO organizer_deletions(id,device,asset_id,state,plan,message,lease) VALUES(?,?,?,?,?,?,?)').run(item.id,device,item.assetId,item.cancel?'cancelled':'preparing',JSON.stringify({files,revision:item.revision,...(item.mediaFingerprint?{mediaFingerprint:item.mediaFingerprint}:{}),...(item.batchVerification?{batchVerification:true}:{})}),item.cancel?'手机已取消':'正在核对关联文件',received)
-      if(!item.cancel)this.enqueue(item.id,{kind:'prepare'})
-    }
-    const submitted=new Map(intents.map(item=>[item.id,item]))
-    for(const approval of approvals){
-      const group=this.db.connection.prepare("SELECT * FROM organizer_deletions WHERE device=? AND state='confirming' AND approval=?").all(device,approval) as Row[]
-      if(!group.length||!group.every(row=>{const item=submitted.get(row.id);return item&&!item.cancel&&item.approval===approval&&row.lease>=received-60_000}))continue
-      const authorized='authorized:'+approval.slice(6)
-      for(const row of group){this.db.connection.prepare("UPDATE organizer_deletions SET state='queued',approval=?,message='整批已由手机核对，自动处理，无需逐张保持连接' WHERE id=? AND state='confirming'").run(authorized,row.id);this.enqueue(row.id,{kind:'execute',approval:authorized})}
-    }
-    // A signed request is a heartbeat for this device's whole batch, including jobs already being checked.
-    this.db.connection.prepare("UPDATE organizer_deletions SET lease=? WHERE device=? AND state IN ('preparing','pending','confirming','queued','checking','executing')").run(received,device)
+      const submitted=new Map(intents.map(item=>[item.id,item]))
+      for(const approval of approvals){
+        const group=this.db.connection.prepare("SELECT * FROM organizer_deletions WHERE device=? AND state='confirming' AND approval=?").all(device,approval) as Row[]
+        if(!group.length||!group.every(row=>{const item=submitted.get(row.id);return item&&!item.cancel&&item.approval===approval&&row.lease>=received-60_000}))continue
+        const authorized='authorized:'+approval.slice(6)
+        for(const row of group){this.db.connection.prepare("UPDATE organizer_deletions SET state='queued',approval=?,message='整批已由手机核对，自动处理，无需逐张保持连接' WHERE id=? AND state='confirming'").run(authorized,row.id);execute.set(row.id,authorized)}
+      }
+      // A signed request is a heartbeat for this device's whole batch, including jobs already being checked.
+      this.db.connection.prepare("UPDATE organizer_deletions SET lease=? WHERE device=? AND state IN ('preparing','pending','confirming','queued','checking','executing')").run(received,device)
+    })
+    for(const id of paused)this.jobs.delete(id)
+    for(const [id,approval] of execute)this.enqueue(id,{kind:'execute',approval})
     // A restart clears in-memory jobs. A reconnect can be a heartbeat or a page
     // that omits an interrupted item; resume preparation, never its old approval.
     for(const row of this.db.connection.prepare("SELECT id FROM organizer_deletions WHERE device=? AND state='preparing'").all(device))this.enqueue(String(row.id),{kind:'prepare'})
@@ -202,7 +251,7 @@ export class DeletionQueue {
   async dismiss(ids:string[],allFailures=false){return this.lock(async()=>{
     if(!Array.isArray(ids)||!ids.length||ids.length>500||ids.some(id=>typeof id!=='string'||!/^[a-zA-Z0-9-]{16,64}$/.test(id)))throw new Error('invalid_ids')
     this.db.transaction(()=>{if(allFailures)this.db.connection.prepare("UPDATE organizer_deletions SET dismissed=1 WHERE state IN ('changed','failed')").run();else for(const id of new Set(ids))this.db.connection.prepare("UPDATE organizer_deletions SET dismissed=1 WHERE id=? AND state IN ('changed','failed','recycled','cancelled','rejected')").run(id)})
-    return {items:this.list()}
+    return {items:this.desktopList()}
   })}
   async cancelTransientSession(device:string){return this.lock(async()=>{
     if(!/^wechat:[a-f0-9-]{36}$/.test(device))throw new Error('invalid_session')
@@ -223,11 +272,12 @@ export class DeletionQueue {
   async decide(id:string,approve:boolean){return this.lock(async()=>{
     const row=this.db.connection.prepare('SELECT * FROM organizer_deletions WHERE id=?').get(id) as Row|undefined
     if(this.closing||!row||!['preparing','pending','confirming','queued','checking'].includes(row.state))throw new Error('not_pending')
-    if(!approve){this.finish(id,'rejected','电脑已取消');this.jobs.delete(id);return this.list()}
-    if(!['pending','confirming'].includes(row.state))throw new Error('not_pending')
+    if(!approve){this.finish(id,'rejected','电脑已取消');this.jobs.delete(id);return this.desktopList()}
+    if(row.state==='confirming')return this.desktopList()
+    if(row.state!=='pending')throw new Error('not_pending')
     if(row.lease<this.clock()-45_000)throw new Error('phone_offline')
     this.db.connection.prepare("UPDATE organizer_deletions SET state='confirming',approval=?,message='电脑已确认，等待手机核对取消记录',lease=? WHERE id=?").run((JSON.parse(row.plan) as Plan).batchVerification?'batch:'+randomUUID():randomUUID(),this.clock(),id)
-    return this.list()
+    return this.desktopList()
   })}
   async approveMany(ids:string[]){return this.lock(async()=>{
     if(this.closing)throw new Error('stopping')
@@ -245,87 +295,170 @@ export class DeletionQueue {
         approved++
       }
     })
-    return {items:this.list(),approved,skipped:ids.length-approved}
+    return {items:this.desktopList(),approved,skipped:ids.length-approved}
   })}
+  private saveProgress(id:string,plan:Plan,state:string,message:string){
+    this.db.connection.prepare('UPDATE organizer_deletions SET plan=?,state=?,message=? WHERE id=?')
+      .run(JSON.stringify(plan),state,message,id)
+  }
+  private complete(row:Row,plan:Plan){
+    const results=plan.outcomes!,done=results.filter(value=>value==='recycled').length
+    if(done>0&&done===plan.files.length){
+      this.saveProgress(row.id,plan,'recycled','已移入电脑回收站，可从回收站恢复')
+      this.metrics.recycled++
+    }else if(!done&&results.includes('changed')&&!results.includes('uncertain')){
+      this.saveProgress(row.id,plan,'changed','文件内容已变化，未完成回收，请重新同步后选择')
+    }else{
+      const hint=results.includes('uncertain')?'部分结果待核对':'其余未回收'
+      this.saveProgress(row.id,plan,'failed',`已回收 ${done}/${results.length} 个文件，${hint}，请检查原位置和回收站，不会自动重试`)
+    }
+  }
   private async execute(row:Row,batch:Batch){
     const id=row.id,plan=JSON.parse(row.plan) as Plan
     this.finish(id,'checking','正在核对关联文件')
     if(this.pauseIfOffline(row))return
     const remaining=plan.files.filter(file=>!this.credited(file,batch))
     try{
+      if(remaining.some(file=>batch.attempted.has(file.path.toLowerCase())))throw Error('attempted')
       const current=remaining.length?await this.plan(row.asset_id,plan.revision,batch,plan):{...plan,files:[]}
       if(JSON.stringify(current)!==JSON.stringify({...plan,files:remaining}))throw new Error('changed')
-      // All files are checked before any operation. The native helper also rechecks each file immediately before recycling.
       await this.verifyHardLinks(plan,batch)
       for(const file of remaining)await this.validate(file,this.isPlannedHardLink(file,plan))
     }catch(error){if(!this.closing&&this.row(id)?.state==='checking')this.finish(id,'changed',planFailure(error,'文件已变化，未执行删除；请重新同步后选择'));return}
     if(this.closing||this.pauseIfOffline(row))return
-    this.finish(id,'executing','正在移入回收站')
-    let completed=0
-    try{for(const file of remaining){if(this.closing)throw new Error('stopping');await this.validate(file,this.isPlannedHardLink(file,plan));await this.recycle(file);completed++;this.finish(id,'executing',`正在移入回收站 ${completed}/${remaining.length} 个文件`)}this.finish(id,'recycled','已移入电脑回收站，可从回收站恢复');for(const file of plan.files)batch.recycled.set(file.path.toLowerCase(),file);this.metrics.recycled++}
-    catch{
-      const missing=(await Promise.all(remaining.map(file=>lstat(file.path).then(()=>false,()=>true)))).some(Boolean)
-      this.finish(id,'failed',missing?`已确认回收 ${completed}/${remaining.length} 个文件，部分处理结果需检查电脑回收站；未继续处理其余文件`:'无法移入回收站，原文件保留；不会永久删除')
+    // Older phones approve one intention at a time. Persist each confirmed move
+    // before starting the next file, so restart never guesses from a missing path.
+    plan.outcomes=plan.files.map(file=>this.credited(file,batch)?'recycled':'unsubmitted')
+    for(const [index,file] of plan.files.entries()){
+      if(plan.outcomes[index]==='recycled')continue
+      if(this.closing)break
+      try{await this.validate(file,this.isPlannedHardLink(file,plan))}
+      catch(error){plan.outcomes[index]=validationFailure(error);break}
+      if(this.closing)break
+      if(this.row(id)?.state==='checking'&&this.pauseIfOffline(row))return
+      if(!['checking','executing'].includes(this.row(id)?.state??''))return
+      plan.outcomes[index]='uncertain'
+      this.saveProgress(id,plan,'executing',`正在移入回收站 ${index+1}/${plan.files.length} 个文件`)
+      batch.attempted.add(file.path.toLowerCase());this.needsRescan=true
+      try{await this.recycle(file);if(!await absent(file))break}
+      catch{break}
+      plan.outcomes[index]='recycled'
+      batch.recycled.set(file.path.toLowerCase(),file)
+      this.saveProgress(id,plan,'executing',`已确认回收 ${index+1}/${plan.files.length} 个文件`)
     }
-    this.needsRescan=true
+    if(['checking','executing'].includes(this.row(id)?.state??''))this.complete(row,plan)
   }
   private async executeGroup(rows:Row[],batch:Batch){
-    const ready:Array<{row:Row;plan:Plan}>=[]
-    for(const row of rows){
+    for(const group of dispatchGroups(rows)){
       if(this.closing)return
-      const latest=this.row(row.id);if(!latest||latest.state!=='queued'||latest.approval!==row.approval)continue
-      this.finish(row.id,'checking','整批已核对，正在准备回收，无需继续保持手机连接')
+      if(await this.dispatch(group,batch))continue
+      // The helper failed or omitted evidence. Revoke authorization only for
+      // untouched work. A former phone echo cannot authorize the next dispatch.
+      this.db.connection.prepare(`UPDATE organizer_deletions SET state='pending',approval='',lease=0,
+        message='前一批处理被中断，此项未提交，请重新确认' WHERE state IN ('checking','queued') AND approval=?`).run(group[0]!.approval)
+      return
+    }
+  }
+  private rejectPreflight(row:Row,plan:Plan,batch:Batch,checking:number,error:unknown){
+    if(this.row(row.id)?.state!=='checking')return
+    plan.outcomes=plan.files.map((file,index)=>this.credited(file,batch)?'recycled':
+      checking===index?validationFailure(error):'unsubmitted')
+    if(plan.outcomes.includes('recycled'))this.complete(row,plan)
+    else this.saveProgress(row.id,plan,'changed',planFailure(error,'照片文件或同步范围已变化，未执行删除；请重新选择'))
+  }
+  private async dispatch(rows:Row[],batch:Batch):Promise<boolean>{
+    const ready:Array<{row:Row;plan:Plan}>=[]
+    const verified=new Map<FilePlan,Stats>()
+    for(const row of rows){
+      if(this.closing)return false
+      const latest=this.row(row.id)
+      if(latest?.state!=='queued'||latest.approval!==row.approval)continue
+      this.finish(row.id,'checking','正在复核照片、关联文件和回收范围')
       const plan=JSON.parse(row.plan) as Plan
+      let checking=-1
       try{
+        if(!plan.files.length||plan.files.length>100)throw Error('invalid_plan')
         const asset=this.reads.getAsset(row.asset_id),resources=this.reads.listResources(row.asset_id)
-        if(!asset||asset.asset_state==='deleted'||(plan.mediaFingerprint?mediaFingerprint(resources)!==plan.mediaFingerprint:Number(asset.revision)!==plan.revision))throw new Error('changed')
+        if(!asset||asset.asset_state==='deleted'||(plan.mediaFingerprint?mediaFingerprint(resources)!==plan.mediaFingerprint:Number(asset.revision)!==plan.revision))throw Error('changed')
         await this.verifyHardLinks(plan,batch)
-        for(const file of plan.files)if(!this.credited(file,batch))await this.checkFile(file,this.isPlannedHardLink(file,plan))
-        if(!this.closing&&this.row(row.id)?.state==='checking')ready.push({row,plan})
-      }catch(error){if(this.row(row.id)?.state==='checking')this.finish(row.id,'changed',planFailure(error,'照片文件或同步范围已变化，未执行删除；请重新选择'))}
-    }
-    if(this.closing)return
-    const selected=ready.filter(item=>this.row(item.row.id)?.state==='checking'&&this.row(item.row.id)?.approval===item.row.approval)
-    const files=new Map<string,FilePlan>()
-    for(const item of selected)for(const file of item.plan.files){
-      if(this.credited(file,batch))continue
-      const old=files.get(file.path.toLowerCase());if(old&&(old.sha256!==file.sha256||old.size!==file.size)){for(const candidate of selected)this.finish(candidate.row.id,'changed','本批关联文件已变化，未执行删除；请重新选择');return}
-      files.set(file.path.toLowerCase(),file)
-    }
-    if(!selected.length)return
-    for(const item of selected)this.finish(item.row.id,'executing','手机已核对本批，正在批量移入回收站；可关闭 App')
-    const outcomes=new Map<string,FileResult>(),all=[...files.values()]
-    for(const item of selected)for(const file of item.plan.files)if(this.credited(file,batch))outcomes.set(file.path.toLowerCase(),{path:file.path,recycled:true})
-    for(let start=0;start<all.length&&!this.closing;start+=1000){
-      const chunk=all.slice(start,start+1000)
-      try{
-        if(this.options.recycleMany||this.recycle===recycleFile){
-          const results=await (this.options.recycleMany??nativeRecycleMany)(chunk),expected=new Set(chunk.map(file=>file.path.toLowerCase()))
-          const seen=new Set<string>()
-          if(!Array.isArray(results)||results.length>chunk.length)throw new Error('invalid_result')
-          for(const result of results){
-            if(!result||typeof result.path!=='string'||!expected.has(result.path.toLowerCase())||seen.has(result.path.toLowerCase())||typeof result.recycled!=='boolean')throw new Error('invalid_result')
-            seen.add(result.path.toLowerCase())
-            // A successful helper reply must also agree with the filesystem. Access
-            // errors or a replacement file are uncertain, never reported as success.
-            const gone=result.recycled&&await lstat(result.path).then(()=>false,error=>(error as NodeJS.ErrnoException).code==='ENOENT')
-            outcomes.set(result.path.toLowerCase(),result.recycled&&!gone?{...result,recycled:false,reason:'unconfirmed'}:result)
-          }
-        }else{
-          for(const file of chunk){try{await this.validate(file,selected.some(item=>this.isPlannedHardLink(file,item.plan)));await this.recycle(file);outcomes.set(file.path.toLowerCase(),{path:file.path,recycled:true})}catch{outcomes.set(file.path.toLowerCase(),{path:file.path,recycled:false,reason:'changed'})}}
+        for(const [index,file] of plan.files.entries()){
+          if(this.credited(file,batch))continue
+          if(batch.attempted.has(file.path.toLowerCase()))throw Error('attempted')
+          checking=index
+          // Check all companions before dispatch. A same-size replacement of
+          // the original must not cause its still-valid exports to move alone.
+          verified.set(file,await this.validate(file,this.isPlannedHardLink(file,plan)))
+          checking=-1
         }
-      }catch{for(const file of chunk)outcomes.set(file.path.toLowerCase(),{path:file.path,recycled:false,reason:'interrupted'})}
+        ready.push({row,plan})
+      }catch(error){this.rejectPreflight(row,plan,batch,checking,error)}
     }
-    // Separate desktop approvals can reference one exact export copy. Credit
-    // only matching files positively recycled in this pass; never retry them.
-    for(const file of all)if(outcomes.get(file.path.toLowerCase())?.recycled)batch.recycled.set(file.path.toLowerCase(),file)
-    for(const item of selected){
-      const results=item.plan.files.map(file=>outcomes.get(file.path.toLowerCase())),done=results.filter(result=>result?.recycled).length
-      if(done===item.plan.files.length){this.finish(item.row.id,'recycled','已移入电脑回收站，可从回收站恢复');this.metrics.recycled++}
-      else if(done===0&&results.some(result=>result?.reason==='changed'))this.finish(item.row.id,'changed','文件内容已变化，原文件保留；请重新同步后选择')
-      else this.finish(item.row.id,'failed',done?`已回收 ${done}/${item.plan.files.length} 个文件，其余未处理；请检查回收站，不会自动重试`:'本批部分文件未能回收，请检查原位置及回收站；不会永久删除或自动重试')
+    // Later photos can take time to hash. Recheck the earlier files just before
+    // the native helper takes its own leases. Never expand the approved set.
+    for(const {row,plan} of ready){
+      if(this.closing)return false
+      for(const [index,file] of plan.files.entries()){
+        const previous=verified.get(file)
+        if(!previous)continue
+        try{
+          const current=await lstat(file.path)
+          if(current.nlink!==previous.nlink)throw Error('hard_link_changed')
+          if(!current.isFile()||current.dev!==previous.dev||current.ino!==previous.ino||current.size!==previous.size||
+            current.ctimeMs!==previous.ctimeMs||current.mtimeMs!==previous.mtimeMs)throw Error('changed')
+          if(!this.roots().some(root=>within(file.path,path.resolve(root))))throw Error('scope')
+        }catch(error){this.rejectPreflight(row,plan,batch,index,error);break}
+      }
     }
-    this.needsRescan=true
+    if(this.closing)return false
+    const selected=ready.filter(({row})=>{
+      const latest=this.row(row.id)
+      return latest?.state==='checking'&&latest.approval===row.approval
+    })
+    if(!selected.length)return true
+    const files=new Map<string,FilePlan>()
+    for(const {plan} of selected)for(const file of plan.files){
+      if(this.credited(file,batch))continue
+      const key=file.path.toLowerCase(),old=files.get(key)
+      if(old&&(old.sha256!==file.sha256||old.size!==file.size)){
+        for(const {row} of selected)this.finish(row.id,'changed','本批关联文件已变化，未执行删除；请重新选择')
+        return true
+      }
+      files.set(key,file)
+    }
+    this.db.transaction(()=>{
+      for(const {row,plan} of selected){
+        plan.outcomes=plan.files.map(file=>this.credited(file,batch)?'recycled':'uncertain')
+        this.saveProgress(row.id,plan,'executing','手机已核对本批，正在批量移入回收站，可关闭 App')
+      }
+    })
+    let outcomes=new Map<string,FileOutcome>()
+    if(files.size){
+      this.needsRescan=true
+      for(const key of files.keys())batch.attempted.add(key)
+      try{
+        const chunk=[...files.values()]
+        if(this.options.recycleMany||this.recycle===recycleFile){
+          const results=await (this.options.recycleMany??nativeRecycleMany)(chunk)
+          outcomes=await reconcileResults(chunk,results)
+        }else{
+          for(const [key,file] of files){
+            if(this.closing)break
+            await this.validate(file,selected.some(item=>this.isPlannedHardLink(file,item.plan)))
+            await this.recycle(file)
+            if(!await absent(file))break
+            outcomes.set(key,'recycled')
+          }
+        }
+      }catch{this.metrics.failedBatches++}
+    }
+    for(const [key,file] of files)if(outcomes.get(key)==='recycled')batch.recycled.set(key,file)
+    this.db.transaction(()=>{
+      for(const {row,plan} of selected){
+        plan.outcomes=plan.files.map(file=>this.credited(file,batch)?'recycled':outcomes.get(file.path.toLowerCase())??'uncertain')
+        this.complete(row,plan)
+      }
+    })
+    return outcomes.size===files.size&&![...outcomes.values()].includes('uncertain')
   }
   private finish(id:string,state:string,message:string){this.db.connection.prepare('UPDATE organizer_deletions SET state=?,message=? WHERE id=?').run(state,message,id)}
   private credited(file:FilePlan,batch:Batch){const done=batch.recycled.get(file.path.toLowerCase());return done?.sha256===file.sha256&&done.size===file.size}
@@ -339,7 +472,11 @@ export class DeletionQueue {
     const info=await lstat(full);if(!info.isFile())throw new Error('not_regular');if(info.nlink>1&&!allowHardLink)throw new Error('hard_link')
     return info
   }
-  private async validate(file:FilePlan,allowHardLink=false){const info=await this.safe(file.path,allowHardLink);if(info.size!==file.size||await hash(file.path)!==file.sha256)throw new Error('changed')}
+  private async validate(file:FilePlan,allowHardLink=false){
+    const info=await this.safe(file.path,allowHardLink)
+    if(info.size!==file.size||await hash(file.path)!==file.sha256)throw new Error('changed')
+    return info
+  }
   private async checkFile(file:FilePlan,allowHardLink=false){const info=await this.safe(file.path,allowHardLink);if(info.size!==file.size)throw new Error('changed')}
   private isPlannedHardLink(file:FilePlan,plan:Plan){return !!plan.hardLinks?.some(group=>group.inScope.some(item=>item.toLowerCase()===file.path.toLowerCase()))}
   private async enumerateHardLinks(file:string,count?:number){
@@ -368,11 +505,11 @@ export class DeletionQueue {
     const files:FilePlan[]=[];const imageHashes=new Set<string>()
     for(const resource of resources){
       const file={path:String(resource.source_path),sha256:String(resource.sha256),size:Number(resource.size_bytes)}
-      if(!/\.(jpe?g|png|webp|mp4)$/i.test(file.path)||!/^source_/.test(String(resource.role))||!/[a-f0-9]{64}/.test(file.sha256))throw new Error('resource')
+      if(!/\.(jpe?g|png|webp|mp4)$/i.test(file.path)||!/^source_/.test(String(resource.role))||!/^[a-f0-9]{64}$/.test(file.sha256))throw new Error('resource')
       if(this.credited(file,batch))continue
       if(requested?.batchVerification)await this.checkFile(file,true);else await this.validate(file,true);files.push(file)
       if(String(resource.role)==='source_high_quality'&&isNativePhotoSource(file.path)&&/\.jpe?g$/i.test(file.path)){
-        if(this.options.exportsFor){for(const copy of this.options.exportsFor(file.path)){await this.checkFile(copy,true);files.push(copy)}}
+        if(this.options.exportsFor){for(const copy of this.options.exportsFor(file.path)){if(this.credited(copy,batch))continue;await this.checkFile(copy,true);files.push(copy)}}
         else{const end=await jpegImageLength(file.path,file.size);if(end)imageHashes.add(await hash(file.path,end))}
       }
     }

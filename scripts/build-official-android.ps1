@@ -34,7 +34,9 @@ $env:MOMO_RELEASE_STORE_PASSWORD = [Text.Encoding]::UTF8.GetString($plain)
 $env:MOMO_RELEASE_STORE_FILE = $store
 $env:MOMO_RELEASE_KEY_ALIAS = $config.alias
 $env:JAVA_HOME = $jdk
-$env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
+if (!$env:ANDROID_HOME) {
+    $env:ANDROID_HOME = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
+}
 if (![IO.Path]::IsPathRooted($OutputDirectory)) { $OutputDirectory = Join-Path $root $OutputDirectory }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 if (!$OutputDirectory.StartsWith($root + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)) { throw 'Release output must stay inside the workspace.' }

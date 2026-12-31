@@ -16,7 +16,12 @@ public interface IConnectionDiagnosticCollector
 public static class ConnectionDiagnosticsPackage
 {
     private const int MaxLogBytes=65536;
-    private static readonly string[] Logs=["startup-timings.json","startup-service-timings.json","startup-error.log","startup-diagnostics.log","game-discovery.log","scan-status.json"];
+    // DesktopRelease publishes three components. Four arbitrary components could be an IP.
+    private static bool IsAppVersion(string? value)=>value is not null &&
+        System.Text.RegularExpressions.Regex.IsMatch(value,@"\A[0-9]{1,4}(\.[0-9]{1,4}){2}\z");
+    private static readonly string[] Logs=["startup-timings.json","startup-service-timings.json","startup-error.log","startup-diagnostics.log","game-discovery.log","scan-status.json","metadata-status.json"];
+    internal static bool IsAllowedEntry(string name)=>name is "ConnectionReport.txt" or "DiagnosticSummary.json" or "反馈说明.txt"
+        || Logs.Any(log=>name=="logs/"+log);
     private static readonly string[] Stages=["configuration","database-and-tls","scanner","lan-listen","cached-metadata","dictionary-enrichment","background-services","runtime-ready","desktop-control","dashboard-ready"];
     private static readonly string[] Codes=["GAME_NOT_FOUND","NO_LAN","PORT_IN_USE","FILE_ACCESS","MISSING_FILE","DATABASE_ERROR","CPU_INSTRUCTION","NATIVE_DEPENDENCY","WRONG_ARCHITECTURE","SERVICE_TIMEOUT","WEBVIEW_MISSING","STARTUP_ERROR","SERVICE_EXIT","FILE_BUSY","DISK_FULL","PATH_TOO_LONG","FILE_VALIDATION"];
     public static void RejectLinks(string path)
@@ -57,6 +62,27 @@ public static class ConnectionDiagnosticsPackage
             foreach(var key in new[]{"scanRootCount","automaticRootCount","extraRootCount"})Number(source,safe,key);
             if(source.TryGetProperty("lastScan",out var last)&&last.ValueKind==JsonValueKind.Object){var values=new Dictionary<string,object?>();foreach(var key in new[]{"filesObserved","resourcesAccepted","resourcesIgnored","assetsCreated","assetsUpdated","assetsDeleted","errorCount"})Number(last,values,key);safe["lastScan"]=values;}
         }
+        else if(name=="metadata-status.json")
+        {
+            if(!source.TryGetProperty("schemaVersion",out var schema)||schema.ValueKind!=JsonValueKind.Number||
+                !schema.TryGetInt32(out var version)||version!=1)throw new InvalidDataException();
+            safe["schemaVersion"]=1;
+            Time(source,safe,"generatedAt");Flag(source,safe,"resolverEnabled");
+            static void Counter(JsonElement obj,Dictionary<string,object?> output,string key)
+            {
+                if(obj.TryGetProperty(key,out var value)&&value.ValueKind==JsonValueKind.Number&&
+                    value.TryGetInt32(out var count)&&count>=0)output[key]=count;
+            }
+            foreach(var key in new[]{"ordinaryPhotos","withNativeToken","withCompleteEnvelope","resolved","failed","pending","withOutfit","withCamera","motionPhotos"})
+                Counter(source,safe,key);
+            if(source.TryGetProperty("failureCategories",out var categories)&&categories.ValueKind==JsonValueKind.Object)
+            {
+                var counts=new Dictionary<string,object?>();
+                foreach(var key in new[]{"rateLimited","attemptLimit","databasePaused","accessOrConfiguration","http","networkOrTimeout","sourceRejected","incompleteEnvelope","invalidResponse","other"})
+                    Counter(categories,counts,key);
+                safe["failureCategories"]=counts;
+            }
+        }
         else if(name=="game-discovery.log")
         {
             Choice(source,safe,"source","cached","manual","environment","registry","shortcut","drive","bounded","running-process","not-found","none");
@@ -86,7 +112,7 @@ public static class ConnectionDiagnosticsPackage
             foreach(var key in new[]{"hresultHex","exitCodeHex"})
                 if(source.TryGetProperty(key,out var value)&&value.ValueKind==JsonValueKind.String&&System.Text.RegularExpressions.Regex.IsMatch(value.GetString()??"",@"\A0x[0-9A-Fa-f]{8}\z"))safe[key]=value.GetString();
             Choice(source,safe,"runtimeStep",Enum.GetNames<PayloadPreparationStep>());
-            if(source.TryGetProperty("appVersion",out var version)&&version.ValueKind==JsonValueKind.String&&System.Text.RegularExpressions.Regex.IsMatch(version.GetString()??"",@"\A[0-9]{1,4}(\.[0-9]{1,4}){2,3}\z"))safe["appVersion"]=version.GetString();
+            if(source.TryGetProperty("appVersion",out var version)&&version.ValueKind==JsonValueKind.String&&IsAppVersion(version.GetString()))safe["appVersion"]=version.GetString();
         }
         return JsonSerializer.SerializeToUtf8Bytes(safe,new JsonSerializerOptions{WriteIndented=true});
     }
@@ -151,9 +177,10 @@ public static class ConnectionDiagnosticsPackage
             {
                 void Add(string name,byte[] bytes){using var entry=zip.CreateEntry(name,CompressionLevel.Optimal).Open();entry.Write(bytes);}
                 void Text(string name,string value)=>Add(name,Encoding.UTF8.GetBytes(value));
-                var validCollection=collected.Status=="ok"&&collected.Report is {Length:>0 and <=131072} report&&report.StartsWith("MomoCamera connection diagnostic report v",StringComparison.Ordinal);
-                if(validCollection)Text("ConnectionReport.txt",collected.Report!);
-                statuses["connectionCheck"]=validCollection?"included":collected.Status is "timeout" or "failed" or "unavailable"?collected.Status:"unavailable";
+                var report=ConnectionReportSanitizer.Filter(collected.Status=="ok"?collected.Report:null);
+                if(report.Text is not null)Text("ConnectionReport.txt",report.Text);
+                statuses["connectionCheck"]=collected.Status is "timeout" or "failed"?collected.Status:report.Status;
+                var safeVersion=IsAppVersion(context.Version)?context.Version:"unknown";
                 foreach(var name in Logs)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -161,8 +188,8 @@ public static class ConnectionDiagnosticsPackage
                     if(bytes is not null)Add("logs/"+name,bytes);
                     statuses[name]=status;
                 }
-                Add("DiagnosticSummary.json",JsonSerializer.SerializeToUtf8Bytes(new{schema=1,serviceProcessRunning=context.ServiceProcessRunning,exportedAt=DateTimeOffset.UtcNow,appVersion=context.Version,appBuild=context.Build,windows=Environment.OSVersion.Version.ToString(),architecture=System.Runtime.InteropServices.RuntimeInformation.OSArchitecture.ToString(),desktopControlPort=desktopPort,collectorExitCode=collected.ExitCode,collectorNativeErrorCode=collected.NativeErrorCode,lastRepairCode=context.LastRepairCode,lastRepairOperation=context.LastRepairOperation is "repair" or "restore"?context.LastRepairOperation:null,lastRepairState=context.LastRepairState is "running" or "completed" or "cancelled" or "launch-failed"?context.LastRepairState:null,files=statuses},new JsonSerializerOptions{WriteIndented=true}));
-                Text("反馈说明.txt","请把此压缩包发给开发者，并补充手机品牌/型号、App版本、连接方式和手机端报错截图。\n压缩包包含连接检查、版本信息和筛选后的启动日志，不包含照片、配对码、密钥、用户名、MAC地址、Wi-Fi名称或个人路径；不会自动上传。\n连接检查仅用于排障，不修改防火墙、热点或网络设置。日志可能来自不同启动时间，旧错误不一定代表本次故障。\nDiagnosticSummary.json列出了缺失或未完成的项目，部分检查失败时其余信息仍可用于排查。\n");
+                Add("DiagnosticSummary.json",JsonSerializer.SerializeToUtf8Bytes(new{schema=1,serviceProcessRunning=context.ServiceProcessRunning,exportedAt=DateTimeOffset.UtcNow,appVersion=safeVersion,appBuild=context.Build,windows=Environment.OSVersion.Version.ToString(),architecture=System.Runtime.InteropServices.RuntimeInformation.OSArchitecture.ToString(),desktopControlPort=desktopPort,collectorExitCode=collected.ExitCode,collectorNativeErrorCode=collected.NativeErrorCode,lastRepairCode=context.LastRepairCode,lastRepairOperation=context.LastRepairOperation is "repair" or "restore"?context.LastRepairOperation:null,lastRepairState=context.LastRepairState is "running" or "completed" or "cancelled" or "launch-failed"?context.LastRepairState:null,files=statuses},new JsonSerializerOptions{WriteIndented=true}));
+                Text("反馈说明.txt","本包仅保存在本机。分享前请自行检查，反馈时说明手机端错误码和连接方式即可。请勿附上连接码、IP 或未遮挡的截图。\n包含连接状态、端口、规则计数、版本及启动、扫描、参数解析汇总。未收录照片、配对凭证、设备名称、原始参数或个人路径。\nC02 表示微信未连上电脑。请核对微信本地网络权限、同一局域网和连接码状态。电脑本机测试不代表手机能访问，端口计数也不能证明会话已建立。\nDiagnosticSummary.json 记录缺失项。partial 表示仅保留部分可识别字段。日志可能来自不同时间，旧错误不一定发生在本次启动。\n");
             }
             cancellationToken.ThrowIfCancellationRequested();RejectLinks(destination);File.Move(temporary,destination,true);
         }

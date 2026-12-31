@@ -86,8 +86,25 @@ public static class WindowsNetworkConflict
     {
         if(!IPAddress.TryParse(host,out var address)||address.AddressFamily!=System.Net.Sockets.AddressFamily.InterNetwork||IPAddress.IsLoopback(address))return 0;
         var adapters=NetworkInterface.GetAllNetworkInterfaces().Where(nic=>nic.OperationalStatus==OperationalStatus.Up&&nic.GetIPProperties().UnicastAddresses.Any(ip=>ip.Address.Equals(address))).Select(nic=>nic.Id).ToArray();
-        if(adapters.Length!=1||!Guid.TryParse(adapters[0],out var adapterId))return 0;
-        object? manager=null;object? connections=null;var categories=new HashSet<int>();
+        return ProfileForAdapters(adapters, ReadNetworkCategories);
+    }
+    internal static int ProfileForAdapters(string[] adapters, Func<Guid, IEnumerable<int>> readCategories)
+    {
+        if (adapters.Length != 1 || !Guid.TryParse(adapters[0], out var adapterId)) return 0;
+        try
+        {
+            // NLM categories are not firewall profile flags. Domain is identifiable but never writable.
+            var profiles = readCategories(adapterId).Select(category => category switch
+            {
+                0 => 4, 1 => 2, 2 => 1, _ => 0
+            }).ToHashSet();
+            return profiles.Count == 1 ? profiles.Single() : 0;
+        }
+        catch { return 0; }
+    }
+    private static IEnumerable<int> ReadNetworkCategories(Guid adapterId)
+    {
+        object? manager=null;object? connections=null;var categories=new List<int>();
         try
         {
             manager=Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("DCB00C01-570F-4A9B-8D69-199FDBA5723B"))!);
@@ -100,14 +117,13 @@ public static class WindowsNetworkConflict
                     var typed=(INetworkConnection)connection;
                     if(typed.GetAdapterId()!=adapterId)continue;
                     network=typed.GetNetwork();int category=((dynamic)network).GetCategory();
-                    categories.Add(category switch{0=>4,1=>2,2=>1,_=>0});
+                    categories.Add(category);
                 }
                 finally{Release(network);Release(connection);}
             }
         }
-        catch{return 0;}
         finally{Release(connections);Release(manager);}
-        return categories.Count==1?categories.Single():0;
+        return categories;
     }
     public static NetworkConflictStatus Inspect(NetworkAuthorizationPlan plan,string host,bool includeMiniProgram = false)
     {

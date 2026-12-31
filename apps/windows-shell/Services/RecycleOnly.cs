@@ -36,7 +36,8 @@ public static class RecycleOnly
                 using var current=File.OpenHandle(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
                 return GetFileInformationByHandle(current,out var actual)
                     &&actual.VolumeSerialNumber==identity.VolumeSerialNumber&&actual.FileIndexHigh==identity.FileIndexHigh&&actual.FileIndexLow==identity.FileIndexLow
-                    &&actual.FileSizeHigh==identity.FileSizeHigh&&actual.FileSizeLow==identity.FileSizeLow;
+                    &&actual.FileSizeHigh==identity.FileSizeHigh&&actual.FileSizeLow==identity.FileSizeLow
+                    &&actual.NumberOfLinks==identity.NumberOfLinks;
             }catch{return false;}
         }
         public void Dispose()=>stream.Dispose();
@@ -117,6 +118,8 @@ public static class RecycleOnly
         catch{return null;}
         finally{stream?.Dispose();}
     }
+    internal static bool CanSubmitBatch(IReadOnlyList<VerifiedFile> leases,int rejected)=>
+        rejected==0 && leases.Count>0 && leases.All(lease=>lease.IsCurrent());
     public static int RunBatch(string requestFile,string resultFile)
     {
         var leases=new List<VerifiedFile>();var shellItems=new List<IShellItem>();var sinks=new List<(BatchFile File,RecycleSink Sink)>();IFileOperation? operation=null;
@@ -141,7 +144,10 @@ public static class RecycleOnly
                 }
                 catch{results.Add(new(file.Path,false,"unavailable"));}
             }
-            try{if(sinks.Count>0)operation.PerformOperations();}catch{/* Each item retains its exact Shell result below. */}
+            // No file has moved yet. If one input failed preflight, its companion files
+            // must not be submitted alone. The caller can show the exact refused set.
+            try{if(CanSubmitBatch(leases,results.Count))operation.PerformOperations();}
+            catch{/* Each item retains its exact Shell result below. */}
             foreach(var (file,sink) in sinks)results.Add(new(file.Path,sink.Recycled&&!File.Exists(file.Path),sink.Recycled&&!File.Exists(file.Path)?"recycled":"not_recycled"));
             using var output=new FileStream(resultFile,FileMode.CreateNew,FileAccess.Write,FileShare.None);
             JsonSerializer.Serialize(output,new{items=results},options);return 0;
@@ -167,9 +173,11 @@ public static class RecycleOnly
     {
         try
         {
-            if(!long.TryParse(sizeText,out var size)||!Validate(file,hash,size))return 2;
+            if(!long.TryParse(sizeText,out var size))return 2;
+            using var lease=OpenVerified(file,hash,size);
+            if(lease is null)return 2;
             var operation=(IFileOperation)new FileOperation();IShellItem? item=null;
-            var sink=new RecycleSink(()=>Validate(file,hash,size));
+            var sink=new RecycleSink(lease.IsCurrent);
             try
             {
                 var iid=typeof(IShellItem).GUID;Marshal.ThrowExceptionForHR(SHCreateItemFromParsingName(file,IntPtr.Zero,ref iid,out item));

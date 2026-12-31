@@ -200,6 +200,9 @@ public partial class MainWindow : Window
             _startupCompleted.TrySetResult(true);
             if (_verificationDirectory is null)
             {
+                // The update helper can still roll back a health-check launch.
+                if (_autoProgramUpdates && _runtimeDirectory is string activeRuntime)
+                    _ = Task.Run(() => RuntimePayload.CleanOldVersions(activeRuntime));
                 _ = Task.Run(() => { try { UpdateInstaller.CleanupCompletedJobs(); } catch (IOException) { } catch (InvalidDataException) { } });
                 _ = CheckForUpdatesQuietlyAsync();
                 _ = CheckIconUpdatesQuietlyAsync();
@@ -337,7 +340,11 @@ public partial class MainWindow : Window
         }
         if (type.GetString() == "checkUpdates") OpenUpdates();
         if(type.GetString() is "authorizeNetwork" or "revokeNetwork") _=AuthorizeNetworkAsync(type.GetString()=="revokeNetwork");
-        if(type.GetString()=="checkNetworkConflicts")_=RefreshNetworkConflictsAsync();
+        if(type.GetString()=="checkNetworkConflicts")
+        {
+            _=RefreshNetworkAuthorizationAsync();
+            _=RefreshNetworkConflictsAsync();
+        }
         if(type.GetString()=="exportConnectionDiagnostics")_=ExportConnectionDiagnosticsAsync();
         if(type.GetString()=="sendSupportDiagnostics")_=SendSupportDiagnosticsAsync();
         if(type.GetString()=="restartSyncService")_=RestartSyncServiceAsync();
@@ -382,30 +389,17 @@ public partial class MainWindow : Window
         var failure=await _service.ReadExitedFailureAsync(_startupCancellation.Token);
         if(failure is not null)StartupDiagnostics.Write(_verificationDirectory is null?RuntimePayload.UserDirectory:Path.Combine(_verificationDirectory,"localdata","NikkiSync"),"service",failure);
     }
-    private async Task RestartSyncServiceAsync(IconPackUpdater? iconUpdater = null)
+    private async Task RestartSyncServiceAsync()
     {
         if(_serviceRestartBusy||_diagnosticExportBusy||_startupCancellation.IsCancellationRequested)return;
         if(_startupInProgress)return;
         _serviceRestartBusy=true;
-        NativeRecoveryStatus.Text=iconUpdater is null?"正在重启同步服务…":"正在安装新图标并刷新同步服务…";UpdateNativeRecoveryActions();
+        NativeRecoveryStatus.Text="正在重启同步服务…";UpdateNativeRecoveryActions();
         try
         {
-            if(iconUpdater is null)await CaptureStoppedServiceAsync();
+            await CaptureStoppedServiceAsync();
             _viewPower?.Stop();
             await _service.StopAsync();
-            if(iconUpdater is not null)
-            {
-                try
-                {
-                    bool activated=await Task.Run(() => iconUpdater.ActivatePrepared(),_startupCancellation.Token);
-                    if(activated)_tray.Notify("素材更新完成","新图标已经安装，正在刷新相册。");
-                }
-                catch(Exception error) when(error is not OperationCanceledException)
-                {
-                    System.Diagnostics.Debug.WriteLine("Icon update activation failed: "+error.GetType().Name);
-                    _tray.Notify("图标更新暂未完成","旧图标仍可使用，下一次启动会自动重试。");
-                }
-            }
             RetryStartup();
         }
         catch(Exception){
@@ -438,7 +432,7 @@ public partial class MainWindow : Window
             var data=_verificationDirectory is null?RuntimePayload.UserDirectory:Path.Combine(_verificationDirectory,"localdata","NikkiSync");
             await CaptureStoppedServiceAsync();
             await ConnectionDiagnosticsPackage.ExportAsync(destination,data,_controlOrigin?.Port??_desktopPort,new(DesktopRelease.Version,DesktopRelease.Build,_lastNetworkRepairCode,_lastNetworkRepairOperation,_lastNetworkRepairState,_service.IsChildRunning),new ConnectionDiagnosticsCollector(),_startupCancellation.Token);
-            Reply(false,"诊断包已保存。请将压缩包发给开发者，并附问题截图。");
+            Reply(false,"诊断包已保存到本机。分享前请先检查，反馈错误码和连接方式即可，请勿附上连接码或 IP。");
         }
         catch(OperationCanceledException){Reply(false,"导出已取消。");}
         catch(Exception error) when(error is IOException or InvalidDataException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or System.Security.SecurityException){Reply(false,"诊断包未能保存，请换一个可写文件夹重试（DIAG-EXPORT）。");}
@@ -525,6 +519,8 @@ public partial class MainWindow : Window
         using var http=new System.Net.Http.HttpClient(new System.Net.Http.HttpClientHandler{UseProxy=false,AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(3)};
         using var status=JsonDocument.Parse(await http.GetStringAsync(new Uri(_controlOrigin,"/api/status")));
         if(status.RootElement.GetProperty("service").GetString()!="ready") throw new InvalidOperationException();
+        if(status.RootElement.TryGetProperty("lanAvailable",out var lan) && lan.ValueKind==JsonValueKind.False)
+            throw new InvalidOperationException("No current LAN address.");
         var appPort = status.RootElement.GetProperty("port").GetInt32();
         var includeMiniProgram = false;
         if (status.RootElement.TryGetProperty("miniProgramPort", out var miniProgram))
@@ -599,7 +595,7 @@ public partial class MainWindow : Window
             _=RefreshNetworkConflictsAsync();
         }
     }
-    private void ReplyNetworkConflicts(bool busy,string message,bool canRepair=true)=>ControlPage.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new{type="networkConflicts",busy,message,canRepair}));
+    private void ReplyNetworkConflicts(bool busy,string message,bool canRepair=true,int? conflictCount=null)=>ControlPage.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new{type="networkConflicts",busy,message,canRepair,conflictCount}));
     private async Task RefreshNetworkConflictsAsync(string prefix="")
     {
         if(_networkAuthorizationBusy||_startupCancellation.IsCancellationRequested)return;
@@ -616,7 +612,8 @@ public partial class MainWindow : Window
                 : "";
             var text=state.Profile is 2 or 4?$"当前连接使用{profile}网络{ports}。检测到 {state.Conflicts} 条当前后台的冲突阻止，其中 {state.Repairable} 条可自动处理。":"无法确认当前连接的网络类型，或这是受管理的域网络；未修改规则，请重新检查或反馈诊断报告。";
             if(state.Profile is 2 or 4&&!state.PolicyAllowsChange)text+=" 电脑安全策略限制修改，请联系管理员。";
-            ReplyNetworkConflicts(false,prefix+(prefix.Length>0?" ":"")+text,state.Profile is 2 or 4&&state.PolicyAllowsChange);
+            ReplyNetworkConflicts(false,prefix+(prefix.Length>0?" ":"")+text,state.Profile is 2 or 4&&state.PolicyAllowsChange,
+                state.Profile is 2 or 4 ? state.Conflicts : null);
         }
         catch{if(!_startupCancellation.IsCancellationRequested&&!_networkAuthorizationBusy&&revision==_networkAuthorizationRevision)ReplyNetworkConflicts(false,prefix+" 暂时无法读取冲突规则，可重新检查或反馈诊断报告。",true);}
     }
@@ -683,15 +680,10 @@ public partial class MainWindow : Window
             using var http = new UpdateHttp();
             var updater = new IconPackUpdater(RuntimePayload.UserDirectory, DesktopRelease.ReadPublicKey(),
                 (url, limit, token) => http.GetBytesAsync(new Uri(url), limit, token));
+            // Activation runs before service startup. Never interrupt live transfers for icons.
             bool ready = await Task.Run(() => updater.CheckWithRetryAsync(DesktopRelease.DefaultIconCatalogUrl, _startupCancellation.Token), _startupCancellation.Token);
             if (ready && !_startupCancellation.IsCancellationRequested)
-            {
-                while ((_serviceRestartBusy || _diagnosticExportBusy || _startupInProgress)
-                    && !_startupCancellation.IsCancellationRequested)
-                    await Task.Delay(500, _startupCancellation.Token);
-                if (!_startupCancellation.IsCancellationRequested)
-                    await RestartSyncServiceAsync(updater);
-            }
+                _tray.Notify("图标更新已下载", "下次启动电脑助手时自动应用。");
         }
         catch (Exception error) { System.Diagnostics.Debug.WriteLine("Icon update check failed: " + error.GetType().Name); }
     }
@@ -966,7 +958,7 @@ public partial class MainWindow : Window
         using var zip=System.IO.Compression.ZipFile.OpenRead(path);
         var names=zip.Entries.Select(entry=>entry.FullName).ToArray();
         var hasReport=names.Contains("ConnectionReport.txt");var hasSummary=names.Contains("DiagnosticSummary.json");
-        var allowed=names.All(name=>name is "ConnectionReport.txt" or "DiagnosticSummary.json" or "反馈说明.txt"||new[]{"startup-timings.json","startup-service-timings.json","startup-error.log","startup-diagnostics.log","game-discovery.log","scan-status.json"}.Any(log=>name=="logs/"+log));
+        var allowed=names.All(ConnectionDiagnosticsPackage.IsAllowedEntry);
         File.WriteAllText(Path.Combine(_verificationDirectory,"connection-diagnostics-verification.json"),JsonSerializer.Serialize(new{hasReport,hasSummary,allowlistedEntries=allowed,actualNativeExport=true,privateFixture=true}));
         using(var image=File.Create(Path.Combine(_verificationDirectory,"connection-diagnostics-screen.png")))await ControlPage.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,image);
         await ControlPage.CoreWebView2.ExecuteScriptAsync("document.querySelector('#close').click();");

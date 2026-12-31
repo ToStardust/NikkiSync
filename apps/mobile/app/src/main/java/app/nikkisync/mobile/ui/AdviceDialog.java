@@ -17,10 +17,10 @@ import android.widget.TextView;
 public final class AdviceDialog {
     private AdviceDialog() {}
 
-    public static void show(Activity activity, String title, String body,
+    public static Dialog show(Activity activity, String title, String body,
                             String primaryLabel, Runnable primaryAction,
                             String secondaryLabel, Runnable secondaryAction) {
-        if (activity.isFinishing() || activity.isDestroyed()) return;
+        if (activity.isFinishing() || activity.isDestroyed()) return null;
         Dialog dialog = new Dialog(activity);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout panel = new LinearLayout(activity);
@@ -64,6 +64,7 @@ public final class AdviceDialog {
             int width=Math.min(activity.getResources().getDisplayMetrics().widthPixels-dp(activity,36),dp(activity,420));
             window.setLayout(width,WindowManager.LayoutParams.WRAP_CONTENT);
         }
+        return dialog;
     }
 
     private static Button button(Activity activity,String label,boolean primary){

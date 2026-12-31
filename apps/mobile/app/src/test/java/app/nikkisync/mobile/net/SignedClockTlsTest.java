@@ -27,6 +27,9 @@ public class SignedClockTlsTest {
     private static Path temp;
     private static String fingerprint;
     private static final AtomicBoolean wrongIdentity=new AtomicBoolean();
+    private static volatile String syncMode="gzip";
+    private static volatile boolean requestedGzip;
+    private static volatile boolean requestedDelta;
     private static long computerTime;
     @BeforeClass public static void start()throws Exception{
         temp=Files.createTempDirectory("momo-clock-tls-");Path store=temp.resolve("fixture.p12");
@@ -43,10 +46,28 @@ public class SignedClockTlsTest {
         serverThread=new Thread(()->{while(!server.isClosed()){
             try(SSLSocket socket=(SSLSocket)server.accept()){
                 socket.setSoTimeout(5000);socket.startHandshake();InputStream in=socket.getInputStream();int state=0,limit=0;
-                while(state<4&&limit++<16384){int b=in.read();if(b<0)break;state=state==0?(b=='\r'?1:0):state==1?(b=='\n'?2:0):state==2?(b=='\r'?3:0):(b=='\n'?4:0);}
+                StringBuilder request=new StringBuilder();
+                while(state<4&&limit++<16384){int b=in.read();if(b<0)break;request.append((char)b);state=state==0?(b=='\r'?1:0):state==1?(b=='\n'?2:0):state==2?(b=='\r'?3:0):(b=='\n'?4:0);}
                 byte[] body=("{\"serverId\":\""+(wrongIdentity.get()?"other-pc":"trusted-pc")+"\",\"protocolVersion\":1}").getBytes(StandardCharsets.UTF_8);
+                String headers=request.toString().toLowerCase(Locale.ROOT),encoding="";
+                boolean assets=headers.startsWith("get /v1/assets?");
+                if(assets)requestedDelta=headers.contains("afterrevision=7")&&headers.contains("includedeleted=true")&&headers.contains("limit=4");
+                if(assets||headers.startsWith("get /v1/changes?")){
+                    requestedGzip=headers.contains("\r\naccept-encoding: gzip\r\n")&&headers.contains("\r\nx-nikkisync-signature:");
+                    body=(assets?"{\"items\":[],\"libraryRevision\":9}":"{\"changes\":[],\"libraryRevision\":9,\"fullResyncRequired\":false}").getBytes(StandardCharsets.UTF_8);
+                    if(!syncMode.equals("legacy")&&requestedGzip){
+                        ByteArrayOutputStream encoded=new ByteArrayOutputStream();
+                        try(var gzip=new java.util.zip.GZIPOutputStream(encoded)){
+                            gzip.write(body);
+                            if(syncMode.equals("oversize"))for(int i=0;i<513;i++)gzip.write(new byte[16384]);
+                        }
+                        body=encoded.toByteArray();
+                        if(syncMode.equals("truncated"))body=Arrays.copyOf(body,body.length-6);
+                        encoding="Content-Encoding: gzip\r\n";
+                    }
+                }
                 String date=DateTimeFormatter.RFC_1123_DATE_TIME.format(Instant.ofEpochMilli(computerTime).atZone(ZoneOffset.UTC));
-                OutputStream out=socket.getOutputStream();out.write(("HTTP/1.1 200 OK\r\nDate: "+date+"\r\nContent-Length: "+body.length+"\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));out.write(body);out.flush();
+                OutputStream out=socket.getOutputStream();out.write(("HTTP/1.1 200 OK\r\nDate: "+date+"\r\n"+encoding+"Content-Length: "+body.length+"\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));out.write(body);out.flush();
             }catch(IOException ignored){/* closed fixture or expected rejected certificate */}
         }},"clock-test-server");serverThread.setDaemon(true);serverThread.start();
     }
@@ -61,6 +82,30 @@ public class SignedClockTlsTest {
         return constructor.newInstance("clock-test",publicKey,key,false);
     }
     private PairedServer peer(String pin){return new PairedServer("trusted-pc","PC","127.0.0.1",server.getLocalPort(),pin,"","",0);}
+    @Test public void signedSyncAcceptsGzipAndLegacyIdentityWithoutChangingTheJsonContract()throws Exception{
+        wrongIdentity.set(false);computerTime=System.currentTimeMillis();
+        var client=new NikkiSyncClient(peer(fingerprint),identity());
+        for(String mode:List.of("legacy","gzip")){
+            syncMode=mode;requestedGzip=false;
+            assertEquals(9,client.assets(null,500).libraryRevision());assertTrue(requestedGzip);
+            assertEquals(9,client.changedAssets(7,4).libraryRevision());
+            assertTrue(requestedDelta);assertTrue(requestedGzip);
+            requestedGzip=false;
+            var delta=client.changes(7);
+            assertTrue(requestedGzip);assertEquals(9,delta.libraryRevision());assertFalse(delta.fullResyncRequired());
+        }
+    }
+    @Test public void invalidGzipCannotPublishPartialJsonOrAdvanceTheCursor()throws Exception{
+        wrongIdentity.set(false);computerTime=System.currentTimeMillis();
+        var client=new NikkiSyncClient(peer(fingerprint),identity());
+        try{
+            for(String mode:List.of("truncated","oversize")){
+                syncMode=mode;
+                assertThrows(IOException.class,()->client.changes(7));
+            }
+        }finally{syncMode="gzip";}
+        assertEquals(9,client.changes(7).libraryRevision());
+    }
     @Test public void signedRequestUsesThePinnedComputersClockAndRetainsAValidEd25519Signature()throws Exception{
         wrongIdentity.set(false);computerTime=System.currentTimeMillis()-3_600_000L;DeviceIdentity identity=identity();
         SignedHttpClient client=new SignedHttpClient(peer(fingerprint),identity);Map<String,String> headers=client.authHeaders("GET","/v1/assets",new byte[0]);

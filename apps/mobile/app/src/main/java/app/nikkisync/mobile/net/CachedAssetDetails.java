@@ -1,6 +1,7 @@
 package app.nikkisync.mobile.net;
 
 import app.nikkisync.mobile.model.Models.AssetDetail;
+import app.nikkisync.mobile.model.Models.Changes;
 import app.nikkisync.mobile.protocol.JsonCodec;
 import app.nikkisync.mobile.storage.AssetDetailCache;
 import org.json.JSONObject;
@@ -63,6 +64,10 @@ public final class CachedAssetDetails {
     }
     public void observe(String assetId,long revision) {
         if(available) try {store.observe(namespace,assetId,revision);}catch(RuntimeException diskFailure) {available=false;}
+    }
+    public void apply(Changes changes) {
+        if(changes.fullResyncRequired()){clear();return;}
+        for(var change:changes.items())observe(change.assetId(),change.revision());
     }
     public void clear() {store.clear(namespace);}
 }

@@ -41,7 +41,9 @@
 .placeholder { display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--nikki-secondary); font-size: 20rpx; }
 .placeholder-mark { width: 36rpx; height: 30rpx; border: 2rpx solid var(--nikki-border); border-radius: 8rpx; margin-bottom: 16rpx; }
 .gallery-message { margin: 24rpx 8rpx 18rpx; font-size: 23rpx; color: var(--nikki-secondary); line-height: 1.65; }
-.connection-diagnostic { margin:8rpx 8rpx 18rpx; font-size:20rpx; color:var(--nikki-secondary); }
+.connection-diagnostic { margin:8rpx 8rpx 18rpx; font-size:24rpx; color:var(--nikki-secondary); }
+.connection-guidance { margin:20rpx 0 28rpx; font-size:28rpx; line-height:1.65; text-align:left; color:var(--nikki-text); }
+.connection-sheet .secondary-action { margin-top:18rpx; width:100%; }
 .pagination { display: flex; justify-content: center; gap: 18rpx; }
 .pagination button { flex: 1; margin: 0; font-size: 25rpx; }
 .preview-label { text-align: center; font-size: 21rpx; color: var(--nikki-secondary); margin-top: 26rpx; }

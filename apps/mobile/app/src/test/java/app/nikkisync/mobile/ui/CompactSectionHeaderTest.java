@@ -23,6 +23,7 @@ public class CompactSectionHeaderTest {
             @Override public void onPhotoClick(AssetSummary asset) {}
             @Override public boolean onPhotoLongClick(AssetSummary asset) {return true;}
         });
+        adapter.enableGroupSelection();
         adapter.setItems(List.of(new AssetSummary("photo","photo","ready","2026-09-12T10:00:00Z",null,1,
                 100,100,false,true,null,null,"2.9","inferred")));
         var header=adapter.onCreateViewHolder(new FrameLayout(context),adapter.getItemViewType(0));

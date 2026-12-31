@@ -59,6 +59,18 @@ public final class RecentPhotoBatchStore {
         }
         LinkedHashSet<String> retained = new LinkedHashSet<>(old.ids());
         retained.retainAll(available);
+        return update(scope,old,retained,added,now);
+    }
+
+    public synchronized Set<String> reconcilePatch(String scope,app.nikkisync.mobile.net.LibraryDelta.Patch patch){
+        if(scope==null||scope.isBlank())return Set.of();
+        Batch old=read(scope);
+        var retained=new LinkedHashSet<>(old.ids());
+        retained.removeAll(patch.removed());
+        return update(scope,old,retained,patch.added(),System.currentTimeMillis());
+    }
+
+    private Set<String> update(String scope,Batch old,LinkedHashSet<String> retained,List<AssetSummary> added,long now){
         if (added.isEmpty()) {
             if (!retained.equals(old.ids())) write(scope, new Batch(retained, old.anchorEpoch(), old.updatedAt()));
             return Set.copyOf(retained);

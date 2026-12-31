@@ -16,6 +16,235 @@ import static org.junit.Assert.*;
 @RunWith(RobolectricTestRunner.class) @Config(sdk=35)
 @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
 public class FilterPageLayoutTest {
+    private org.robolectric.android.controller.ActivityController<MainActivity> controller;
+    private MainActivity touchActivity()throws Exception{
+        // Touch dispatch needs an attached window for View.post(performClick).
+        controller=Robolectric.buildActivity(MainActivity.class).setup().visible();
+        MainActivity a=controller.get();
+        var scale=android.animation.ValueAnimator.class.getDeclaredMethod("setDurationScale",float.class);
+        scale.setAccessible(true);scale.invoke(null,1f);
+        a.navigationHost().close();
+        var loader=MainActivity.class.getDeclaredField("imageLoader");loader.setAccessible(true);
+        loader.set(a,new app.nikkisync.mobile.media.ImageLoader(a));
+        call(a,"buildUi");
+        return a;
+    }
+    private static void touch(View view,long down,int action,int x,int y){
+        MotionEvent event=MotionEvent.obtain(down,android.os.SystemClock.uptimeMillis(),action,x,y,0);
+        try{view.dispatchTouchEvent(event);}finally{event.recycle();}
+    }
+    private static void tap(View view,android.graphics.Rect hit){
+        long down=android.os.SystemClock.uptimeMillis();
+        touch(view,down,MotionEvent.ACTION_DOWN,hit.centerX(),hit.centerY());
+        touch(view,down,MotionEvent.ACTION_UP,hit.centerX(),hit.centerY());
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+    }
+    private static void settleWindow(){
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(750));
+    }
+    private static app.nikkisync.mobile.ui.GalleryAdapter longPressFirst(MainActivity a)throws Exception{
+        var adapter=(app.nikkisync.mobile.ui.GalleryAdapter)get(a,"adapter");
+        var grid=(androidx.recyclerview.widget.RecyclerView)get(a,"galleryList");
+        adapter.setItems(List.of(versionPhoto("one","1001","2.11","explicit"),versionPhoto("two","1001","2.11","explicit")));
+        call(a,"updateSelection");settleWindow();
+        var host=a.navigationHost();
+        var tile=bounds(grid.findViewHolderForAdapterPosition(1).itemView,host);
+        long down=android.os.SystemClock.uptimeMillis();
+        touch(host,down,MotionEvent.ACTION_DOWN,tile.centerX(),tile.centerY());
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(ViewConfiguration.getLongPressTimeout()+150));
+        touch(host,down,MotionEvent.ACTION_UP,tile.centerX(),tile.centerY());
+        settleWindow();
+        assertEquals(1,adapter.selectedCount());
+        return adapter;
+    }
+
+    private static app.nikkisync.mobile.ui.chrome.PhotoViewerPage previewSecond(MainActivity a)throws Exception{
+        var host=a.navigationHost();
+        var grid=(androidx.recyclerview.widget.RecyclerView)get(a,"galleryList");
+        var photo=bounds(grid.findViewHolderForAdapterPosition(2).itemView,host);
+        // Keep clear of the bottom-right 48dp selection target on small screens.
+        photo.right=photo.centerX();photo.bottom=photo.centerY();
+        tap(host,photo);
+        settleWindow();
+        assertEquals("preview at "+photo+", selected="+((app.nikkisync.mobile.ui.GalleryAdapter)grid.getAdapter()).selectedCount(),1,host.overlayCount());
+        return (app.nikkisync.mobile.ui.chrome.PhotoViewerPage)host.getChildAt(host.getChildCount()-1);
+    }
+
+    @Test public void cancelDuringVisibleGalleryReturnFinishesOnePreviewAndClearsOnce()throws Exception{
+        MainActivity a=touchActivity();
+        try{
+            var adapter=longPressFirst(a);
+            var host=a.navigationHost();
+            var cancel=bounds((View)get(a,"selectModeButton"),host);
+            var preview=previewSecond(a);
+            assertEquals(1,adapter.selectedCount());
+            a.getOnBackPressedDispatcher().onBackPressed();
+            var animation=(android.animation.ValueAnimator)get(host,"animation");
+            animation.pause();animation.setCurrentPlayTime(160);
+            assertTrue(preview.getReveal()<.2f);assertTrue(host.hasOverlay());
+            tap(host,cancel);
+            assertFalse("the fading viewer must not eat cancel",adapter.isPicking());
+            assertEquals(0,adapter.selectedCount());assertFalse(host.hasOverlay());
+            settleWindow();
+            assertFalse(host.hasOverlay());assertTrue(((Map<?,?>)get(a,"viewerConnections")).isEmpty());
+            assertEquals(View.VISIBLE,((View)get(a,"navigationDock")).getVisibility());
+        }finally{close(a);}
+    }
+
+    @Test public void repeatedCancelDoesNotOpenAnEmptyBatch()throws Exception{
+        MainActivity a=touchActivity();
+        try{
+            var adapter=longPressFirst(a);
+            var host=a.navigationHost();
+            var button=(Button)get(a,"selectModeButton");
+            var hit=bounds(button,host);
+            tap(host,hit);assertFalse("first tap exits",adapter.isPicking());
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(65));
+            assertEquals(hit,bounds(button,host));
+            tap(host,hit);assertFalse("a second tap must not re-enter",adapter.isPicking());
+            settleWindow();tap(host,bounds(button,host));assertTrue("later selection works",adapter.isPicking());
+            tap(host,bounds(button,host));assertFalse("immediate cancel is allowed",adapter.isPicking());
+            button.performClick();assertTrue("independent accessibility click still works",adapter.isPicking());
+        }finally{close(a);}
+    }
+
+    @Test public void repeatedPreviewReturnAndCancelledTouchesKeepGalleryInteractionStable()throws Exception{
+        MainActivity a=touchActivity();
+        try{
+            var host=a.navigationHost();
+            var button=(Button)get(a,"selectModeButton");
+            for(int i=0;i<12;i++){
+                var adapter=longPressFirst(a);
+                var picked=adapter.selectedItems();
+                var preview=previewSecond(a);
+                if(i%2==0)a.getOnBackPressedDispatcher().onBackPressed();
+                else tap(host,bounds(findButton(preview,"关闭"),host));
+                // Freeze a system Back frame before idling. A toolbar click can
+                // already have run the animator to completion on the test looper.
+                if(i%4==0){
+                    var animation=(android.animation.ValueAnimator)get(host,"animation");
+                    assertNotNull("system Back animation on cycle "+i,animation);
+                    animation.pause();animation.setCurrentPlayTime(180);
+                }else settleWindow();
+                assertEquals(picked,adapter.selectedItems());
+                var hit=bounds(button,host);
+                long down=android.os.SystemClock.uptimeMillis();
+                touch(host,down,MotionEvent.ACTION_DOWN,hit.centerX(),hit.centerY());
+                touch(host,down,MotionEvent.ACTION_CANCEL,hit.centerX(),hit.centerY());
+                assertFalse(host.hasOverlay());
+                assertEquals("a cancelled touch cannot clear picks",picked,adapter.selectedItems());
+                tap(host,hit);assertFalse("cancel on cycle "+i,adapter.isPicking());
+                tap(host,hit);assertFalse("repeat on cycle "+i,adapter.isPicking());
+                assertEquals(View.GONE,((View)get(a,"selectionBar")).getVisibility());
+                assertEquals(View.VISIBLE,((View)get(a,"navigationDock")).getVisibility());
+                assertTrue(((Map<?,?>)get(a,"viewerConnections")).isEmpty());
+            }
+        }finally{close(a);}
+    }
+
+    @Test public void uncommittedOrCoveredPreviewAndOtherTargetsNeverCancelTheBatch()throws Exception{
+        MainActivity a=touchActivity();
+        try{
+            var adapter=longPressFirst(a);
+            var host=a.navigationHost();
+            var cancel=bounds((View)get(a,"selectModeButton"),host);
+            var preview=previewSecond(a);
+            host.progress(.95f);
+            long down=android.os.SystemClock.uptimeMillis();
+            touch(host,down,MotionEvent.ACTION_DOWN,cancel.centerX(),cancel.centerY());
+            touch(host,down,MotionEvent.ACTION_CANCEL,cancel.centerX(),cancel.centerY());
+            assertEquals(1,adapter.selectedCount());assertTrue(host.hasOverlay());
+            host.cancel();settleWindow();
+            host.showSheet(new View(a));settleWindow();host.commit();tap(host,cancel);
+            assertEquals(1,adapter.selectedCount());settleWindow();assertEquals(1,host.overlayCount());
+            preview.dismiss();
+            var animation=(android.animation.ValueAnimator)get(host,"animation");
+            animation.pause();animation.setCurrentPlayTime(15);tap(host,cancel);
+            assertEquals(1,adapter.selectedCount());assertTrue("early closing gesture",host.hasOverlay());
+            animation.setCurrentPlayTime(160);
+            tap(host,bounds((View)get(a,"saveButton"),host));
+            tap(host,bounds((View)get(a,"deleteSelected"),host));
+            assertTrue(host.hasOverlay());assertEquals(1,adapter.selectedCount());
+            animation.end();settleWindow();assertFalse(host.hasOverlay());assertEquals(1,adapter.selectedCount());
+        }finally{close(a);}
+    }
+
+    @Test public void galleryRowMeasuresBothInsetsBeforeFirstLayoutAndAfterResize() {
+        var context=RuntimeEnvironment.getApplication();
+        var grid=new androidx.recyclerview.widget.RecyclerView(context);
+        grid.setLayoutManager(new androidx.recyclerview.widget.GridLayoutManager(context,3));
+        View search=new View(context),selection=new View(context);
+        var row=new app.nikkisync.mobile.ui.GalleryActionRow(grid,search,selection);
+        int gutter=Math.round(4*context.getResources().getDisplayMetrics().density);
+        for(int left:new int[]{46,96}){
+            grid.setPadding(left,150,46,120);
+            // The grid's layout callback propagates late insets even at the same window width.
+            if(left==96){
+                grid.measure(exact(1220),exact(2656));grid.layout(0,0,1220,2656);
+            }
+            row.measure(exact(1220),exact(182));row.layout(0,0,1220,182);
+            for(View child:new View[]{search,selection}){
+                assertEquals(left+gutter,child.getLeft());
+                assertEquals(1220-46-gutter,child.getRight());
+            }
+        }
+    }
+
+    @Test public void scrollingSearchAndPickingPreservePhotoAnchorAndOnlyOneDock() throws Exception {
+        MainActivity a=activity();
+        try {
+            var adapter=(app.nikkisync.mobile.ui.GalleryAdapter)get(a,"adapter");
+            var grid=(androidx.recyclerview.widget.RecyclerView)get(a,"galleryList");
+            List<AssetSummary> photos=new ArrayList<>();
+            for(int n=0;n<90;n++)photos.add(versionPhoto("demo"+n,"1001","2.11","explicit"));
+            adapter.setItems(photos);call(a,"updateSelection");top(a);
+            View search=(View)get(a,"gallerySearchActions"),slot=(View)search.getParent();
+            Button pick=(Button)get(a,"selectModeButton");
+            View nav=(View)get(a,"navigationDock"),batch=(View)get(a,"selectionBar");
+            assertEquals(View.VISIBLE,slot.getVisibility());
+            assertTrue(bounds(search,a.navigationHost()).bottom<=bounds(grid.getChildAt(0),a.navigationHost()).top);
+            assertTrue(pick.getHeight()>=dp(a,48));
+            int dockTop=bounds(nav,a.navigationHost()).top;
+            grid.scrollBy(0,dp(a,630));top(a);
+            assertEquals(View.INVISIBLE,slot.getVisibility());
+            int pos=((androidx.recyclerview.widget.GridLayoutManager)grid.getLayoutManager()).findFirstVisibleItemPosition();
+            int y=grid.getLayoutManager().findViewByPosition(pos).getTop();
+            pick.performClick();top(a);
+            assertTrue(adapter.isPicking());assertEquals(0,adapter.selectedCount());
+            assertEquals(View.GONE,nav.getVisibility());assertEquals(View.VISIBLE,batch.getVisibility());
+            assertEquals(dockTop,bounds(batch,a.navigationHost()).top);
+            assertFalse(((Button)get(a,"saveButton")).isEnabled());
+            assertFalse(((Button)get(a,"deleteSelected")).isEnabled());
+            adapter.toggle(photos.get(21));call(a,"updateSelection");top(a);
+            assertTrue(((Button)get(a,"saveButton")).isEnabled());
+            assertEquals("已选 1 张",((TextView)get(a,"titleLabel")).getText().toString());
+            assertEquals(y,grid.getLayoutManager().findViewByPosition(pos).getTop());
+            ((View)get(a,"clearPicks")).performClick();
+            assertTrue(adapter.isPicking());assertEquals(0,adapter.selectedCount());
+            var back=(androidx.activity.OnBackPressedCallback)get(a,"leaveSelection");
+            assertTrue(back.isEnabled());back.handleOnBackPressed();top(a);
+            assertFalse(back.isEnabled());assertFalse(adapter.isPicking());assertEquals(View.VISIBLE,nav.getVisibility());
+            assertEquals(View.GONE,batch.getVisibility());
+            assertEquals(y,grid.getLayoutManager().findViewByPosition(pos).getTop());
+            ((View)get(a,"titleLabel")).performClick();top(a);
+            assertEquals(View.VISIBLE,slot.getVisibility());
+            assertEquals(View.VISIBLE,search.getVisibility());
+        }finally{close(a);}
+    }
+
+    @Test public void pairedComputerDrawerKeepsRefreshTroubleshootingAndRescanSeparate() throws Exception {
+        MainActivity a=activity();
+        try {
+            call(a,"showComputerActions");View drawer=top(a);
+            assertNotNull(findButton(drawer,"刷新图库"));assertNotNull(findButton(drawer,"连接自查"));
+            assertNotNull(findButton(drawer,"扫码配对电脑"));
+            call(a,"showComputerActions");assertEquals(1,a.navigationHost().overlayCount());
+            findButton(drawer,"取消").performClick();top(a);
+            assertEquals(0,a.navigationHost().overlayCount());
+            call(a,"showComputerActions");assertNotNull(findButton(top(a),"刷新图库"));
+        }finally{close(a);}
+    }
+
     @Test public void searchAndFilterShareOneRowAndLeaveProgressRoomOnSmallPhones() throws Exception {
         MainActivity activity=activity();
         try {
@@ -123,7 +352,14 @@ public class FilterPageLayoutTest {
 
     private static AssetSummary photo(String id,String folder){return new AssetSummary(id,"photo","ready","2026-10-27T01:00:00Z","1001",1,100,200,false,false,null,"r",null,null).withSource(folder+"\\photo.jpeg",folder,123L);}
     private static MainActivity activity()throws Exception{MainActivity a=Robolectric.buildActivity(MainActivity.class).get();call(a,"buildUi");return a;}
-    private static void close(MainActivity a)throws Exception{a.navigationHost().close();for(String name:new String[]{"io","organizerIo","organizerNetworkIo"})((java.util.concurrent.ExecutorService)get(a,name)).shutdownNow();}
+    private void close(MainActivity a)throws Exception{
+        if(controller!=null){
+            controller.pause().stop().destroy();
+            return;
+        }
+        a.navigationHost().close();
+        for(String name:new String[]{"io","organizerIo","organizerNetworkIo"})((java.util.concurrent.ExecutorService)get(a,name)).shutdownNow();
+    }
     private static View top(MainActivity a){ViewGroup nav=a.navigationHost();for(int i=0;i<5;i++){nav.measure(exact(dp(a,360)),exact(dp(a,800)));nav.layout(0,0,dp(a,360),dp(a,800));globalLayout(nav);Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(250));}return nav.getChildAt(nav.getChildCount()-1);}
     // These manually built, unattached views have separate observers; a real ViewRoot dispatches the shared observer.
     private static void globalLayout(View view){view.getViewTreeObserver().dispatchOnGlobalLayout();if(view instanceof ViewGroup group)for(int i=0;i<group.getChildCount();i++)globalLayout(group.getChildAt(i));}

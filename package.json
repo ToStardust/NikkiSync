@@ -12,6 +12,10 @@
     "tools/*"
   ],
   "scripts": {
+    "test:ci": "npm run build && node --test --test-isolation=none \"packages/*/dist/test/*.test.js\" \"apps/pc-companion/dist/test/*.test.js\" && node --test --test-isolation=none \"tools/**/*.test.mjs\"",
+    "test:diagnostics": "node --test --test-isolation=none tools/connection-diagnostics/launcher.test.mjs && powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/connection-diagnostics/Collect-ConnectionInfo.Tests.ps1",
+    "test:channels": "node --test --test-isolation=none tools/releases/channel-audit.test.mjs",
+    "audit:channels": "node tools/releases/check-channels.mjs",
     "test:decoded-metadata": "node --test --test-isolation=none packages/core/dist/test/decoded-metadata.test.js apps/pc-companion/dist/test/cached-decoded-metadata.test.js apps/pc-companion/dist/test/scanner-progress.test.js apps/pc-companion/dist/test/scanner-diagnostics.test.js tools/releases/source-privacy.test.mjs",
     "test:wechat-resume": "node --test --test-isolation=none tools/wechat-gallery/resume.test.mjs",
     "test:wechat-connect": "npm run build && node --test --test-isolation=none tools/wechat-gallery/connection-diagnostics.test.mjs tools/wechat-gallery/resume.test.mjs tools/wechat-gallery/desktop.test.mjs tools/wechat-gallery/shared-lan.test.mjs",

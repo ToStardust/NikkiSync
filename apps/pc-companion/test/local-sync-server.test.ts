@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
 import { mkdtemp, mkdir, rm, writeFile,readFile,realpath } from 'node:fs/promises'
 import net from 'node:net'
+import https from 'node:https'
+import { gunzipSync } from 'node:zlib'
 import tls from 'node:tls'
 import os from 'node:os'
 import path from 'node:path'
@@ -62,6 +64,26 @@ test('paired realtime handshake and hello work over the production TLS transport
     const keys=generateKeyPairSync('ed25519',{publicKeyEncoding:{type:'spki',format:'pem'},privateKeyEncoding:{type:'pkcs8',format:'pem'}});
     const pairing=new PairingService(db),qr=pairing.createQrPayload({host:'127.0.0.1',port:address.port,tlsFingerprintSha256:identity.fingerprintSha256});
     pairing.pair({pairingToken:qr.pairingToken,device:{deviceId:'tls_phone',deviceName:'Test',platform:'android',publicKey:keys.publicKey,appVersion:'test'}},'PC');
+    const assets = new AssetRepository(db)
+    for(let i=0;i<60;i++)assets.create({assetId:'tls_asset_'+i,uid:String(100+i%2),assetType:'photo',discoveredAt:'2026-12-29'})
+    server.accounts.setSelection(['100'])
+    const route = '/v1/assets?limit=500'
+    const page = await new Promise<Buffer>((resolve,reject)=>{
+      const headers = {...signedHeaders(keys.privateKey,'tls_phone','GET',route),'Accept-Encoding':'gzip'}
+      https.get({host:'127.0.0.1',port:address.port,path:route,headers,agent:false,rejectUnauthorized:false},response=>{
+        const chunks: Buffer[] = []
+        response.on('data',chunk=>chunks.push(chunk))
+        response.on('error',reject)
+        response.on('end',()=>{
+          if (response.statusCode!==200 || response.headers['content-encoding']!=='gzip') {
+            reject(new Error('expected gzip over TLS'))
+          } else resolve(Buffer.concat(chunks))
+        })
+      }).on('error',reject)
+    })
+    const items=JSON.parse(gunzipSync(page).toString()).items as {uid:string}[]
+    assert.equal(items.length,30)
+    assert.ok(items.every(item=>item.uid==='100'))
     socket=tls.connect({host:'127.0.0.1',port:address.port,rejectUnauthorized:false});
     await new Promise<void>((resolve,reject)=>{socket!.once('secureConnect',resolve);socket!.once('error',reject)});
     let wire=Buffer.alloc(0);socket.on('data',chunk=>{wire=Buffer.concat([wire,chunk])});
@@ -343,9 +365,10 @@ test('LocalSyncServer pairs, authenticates, pages, streams ranges, reports chang
 
     const resourcePath = '/v1/assets/asset_test/resources/resource_test'
     const ranged = await fetch(`${base}${resourcePath}`, {
-      headers: { ...signedHeaders(deviceKeys.privateKey, 'phone_test', 'GET', resourcePath), Range: 'bytes=2-5' }
+      headers: { ...signedHeaders(deviceKeys.privateKey, 'phone_test', 'GET', resourcePath), Range: 'bytes=2-5', 'Accept-Encoding':'gzip' }
     })
     assert.equal(ranged.status, 206); assert.equal(await ranged.text(), '2345')
+    assert.equal(ranged.headers.get('content-encoding'),null)
     assert.equal(ranged.headers.get('x-nikkisync-sha256'), sha256(media))
 
     const changesPath = '/v1/changes?after=0'
@@ -354,15 +377,20 @@ test('LocalSyncServer pairs, authenticates, pages, streams ranges, reports chang
     assert.equal((await changes.json() as { changes: unknown[] }).changes.length, 2)
 
     const wsPath = '/ws/v1'
-    const wsHeaders = signedHeaders(deviceKeys.privateKey, 'phone_test', 'GET', wsPath)
-    const socket = net.createConnection({ host: '127.0.0.1', port: address.port })
-    await new Promise<void>((resolve) => socket.once('connect', () => resolve()))
-    socket.write([
-      `GET ${wsPath} HTTP/1.1`, `Host: 127.0.0.1:${address.port}`, 'Upgrade: websocket', 'Connection: Upgrade',
-      `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`, 'Sec-WebSocket-Version: 13',
-      ...Object.entries(wsHeaders).map(([key, value]) => `${key}: ${value}`), '', ''
-    ].join('\r\n'))
-    const hello = JSON.parse(await readWsText(socket)) as { event: string; libraryRevision: number }
+    async function connectPhone() {
+      const wsHeaders = signedHeaders(deviceKeys.privateKey, 'phone_test', 'GET', wsPath)
+      const socket = net.createConnection({ host: '127.0.0.1', port: address.port })
+      await new Promise<void>((resolve,reject) => { socket.once('connect', resolve); socket.once('error', reject) })
+      const greeting = readWsText(socket)
+      socket.write([
+        `GET ${wsPath} HTTP/1.1`, `Host: 127.0.0.1:${address.port}`, 'Upgrade: websocket', 'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`, 'Sec-WebSocket-Version: 13',
+        ...Object.entries(wsHeaders).map(([key, value]) => `${key}: ${value}`), '', ''
+      ].join('\r\n'))
+      const hello = JSON.parse(await greeting) as { event: string; libraryRevision: number }
+      return {socket,hello}
+    }
+    const {socket,hello} = await connectPhone()
     assert.equal(hello.event, 'server.hello'); assert.equal(hello.libraryRevision, 2)
 
     const nextMediaPath = path.join(temp, 'photo2.jpeg')
@@ -374,7 +402,30 @@ test('LocalSyncServer pairs, authenticates, pages, streams ranges, reports chang
         pathKey: nextMediaPath.replaceAll('\\', '/').toLowerCase(), mimeType: 'image/jpeg', fileExt: '.jpeg', sizeBytes: 4, sha256: sha256(Buffer.from('next')), stableState: 'stable', isDerived: false }]
     })
     assert.equal((JSON.parse(await nextEvent) as { event: string }).event, 'asset.created')
+    const scopeEvent = readWsText(socket)
+    server.accounts.sourceGroups()
+    server.accounts.setSelection(['100'])
+    const hint = JSON.parse(await scopeEvent)
+    assert.equal(hint.event, 'library.rescan.completed')
+    assert.ok(!('assetId' in hint))
+    const visibleEvent = readWsText(socket)
+    assets.softDelete('asset_next')
+    assets.reconcile({assetId:'asset_shared',uid:'100',assetType:'photo',discoveredAt:'2026',resources:[]})
+    const seen = JSON.parse(await visibleEvent)
+    assert.equal(seen.assetId, 'asset_shared')
     socket.destroy()
+    assets.softDelete('asset_test')
+    const removed = assets.softDelete('asset_shared')
+    const reconnected = await connectPhone()
+    try {
+      assert.equal(reconnected.hello.event, 'server.hello')
+      assert.equal(reconnected.hello.libraryRevision, removed)
+      const route = '/v1/changes?after=' + seen.revision
+      const response = await fetch(base+route,{headers:signedHeaders(deviceKeys.privateKey,'phone_test','GET',route)})
+      const delta = await response.json() as {changes:{assetId:string;type:string}[];fullResyncRequired:boolean}
+      assert.equal(delta.fullResyncRequired,false)
+      assert.deepEqual(delta.changes.map(c=>[c.assetId,c.type]),[['asset_shared','asset.deleted']])
+    } finally { reconnected.socket.destroy() }
   } finally {
     await server.stop(); db.close(); await rm(temp, { recursive: true, force: true })
   }

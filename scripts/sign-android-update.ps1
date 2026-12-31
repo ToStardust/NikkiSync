@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Apk,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidateLength(0,2000)][string]$Notes = ''
+    [ValidateLength(0,2000)][string]$Notes = '',
+    [switch]$GitHubPublicBeta
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,7 +32,7 @@ $feed = [ordered]@{
     AppId = 'app.nikkisync.mobile'
     Version = $version
     VersionCode = [int]$package.Groups[1].Value
-    DownloadUrl = "https://cnb.cool/nikkisync/icon-packs/-/releases/download/android-update-test/$($file.Name)"
+    DownloadUrl = if ($GitHubPublicBeta) { "https://github.com/ToStardust/NikkiSync/releases/download/v$version-public-beta.1/$($file.Name)" } else { "https://cnb.cool/nikkisync/icon-packs/-/releases/download/android-update-test/$($file.Name)" }
     Sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     Size = $file.Length
     Notes = $Notes

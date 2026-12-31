@@ -1,4 +1,4 @@
-param([string]$OutputDirectory = 'release\NikkiSync-Portable', [string]$BunExecutable = 'bun', [string]$DesktopVersion = '1.0.39', [long]$DesktopBuild = 2026111107, [switch]$IncludeWeChatLiveTools, [switch]$IncludeWeChatMotionTools, [ValidateSet('AppOnly', 'AppAndMiniProgram')][string]$ClientEdition = 'AppAndMiniProgram', [scriptblock]$WindowsSigner, [string]$LocalDecoderDll, [string]$FullIconPack, [switch]$SharedWeChatPort)
+param([string]$OutputDirectory = 'release\NikkiSync-Portable', [string]$BunExecutable = 'bun', [string]$DesktopVersion = '1.0.48', [long]$DesktopBuild = 2026123101, [switch]$IncludeWeChatLiveTools, [switch]$IncludeWeChatMotionTools, [ValidateSet('AppOnly', 'AppAndMiniProgram')][string]$ClientEdition = 'AppAndMiniProgram', [scriptblock]$WindowsSigner, [string]$LocalDecoderDll, [string]$FullIconPack, [switch]$SharedWeChatPort)
 
 $ErrorActionPreference = 'Stop'
 

@@ -28,7 +28,8 @@ public final class PhotoCacheKey {
     }
     public static String thumbnail(PairedServer server,AssetSummary asset){return key(server,asset,false);}
     public static String preview(PairedServer server,AssetSummary asset){return key(server,asset,true);}
-    static String fileName(PairedServer server,AssetSummary asset,boolean preview){return hash(identity(server,asset))+"-"+hash(key(server,asset,preview))+".jpg";}
+    static String fileName(PairedServer server,AssetSummary asset,boolean preview){return fileName(server,asset,preview,hash(identity(server,asset)));}
+    static String fileName(PairedServer server,AssetSummary asset,boolean preview,String prefix){return prefix+"-"+hash(key(server,asset,preview))+".jpg";}
     public static String legacy(PairedServer server,AssetSummary asset){return server.serverId()+":"+server.tlsFingerprintSha256()+":"+asset.assetId()+":"+resource(asset,false)+":r"+asset.revision();}
     static String hash(String key){
         try{byte[] bytes=MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8));char[] hex="0123456789abcdef".toCharArray(),out=new char[bytes.length*2];for(int i=0;i<bytes.length;i++){out[i*2]=hex[(bytes[i]&255)>>>4];out[i*2+1]=hex[bytes[i]&15];}return new String(out);}

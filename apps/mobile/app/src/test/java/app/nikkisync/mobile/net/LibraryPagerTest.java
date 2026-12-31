@@ -7,6 +7,61 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class LibraryPagerTest {
+    @Test public void realtimeBurstDuringFeedOrPagingQueuesAtMostOneUncoveredCheck(){
+        var requests=new LibraryRefresh();
+        assertTrue(requests.beginFeed());
+        for(int i=11;i<=1000;i++)requests.observe(i);
+        assertFalse(requests.beginFeed());
+        requests.finishFeed();
+        assertTrue(requests.needsCheck(999));
+        assertTrue(requests.beginFeed());
+        requests.observe(998);
+        requests.finishFeed();
+        assertFalse(requests.needsCheck(1000));
+        requests.observe(2000);
+        requests.beginSnapshot();
+        requests.observe(2002);
+        requests.observe(2001);
+        assertTrue(requests.needsCheck(2001));
+        assertFalse(requests.needsCheck(2002));
+        assertTrue(requests.beginFeed());
+        requests.finishFeed();
+        assertFalse(requests.needsCheck(5)); // A rollback cannot loop on an old hint.
+    }
+    @Test public void reconnectAdvancesOnlyWithCompleteEmptyFeedAndMatchingHead()throws Exception{
+        var saved=new LibraryPager.Snapshot(List.of(photo(1,1),photo(2,2)),12);
+        for(Changes feed:List.of(new Changes(List.of(),20,false),new Changes(List.of(),19,false),
+                new Changes(List.of(),20,true),new Changes(List.of(new Change(15,"asset.deleted","asset_2","2026")),20,false))){
+            List<Integer> limits=new ArrayList<>();
+            var result=LibraryPager.read((cursor,limit)->{limits.add(limit);return new AssetPage(List.of(photo(1,1)),limit==1?"more":null,20);},
+                ()->true,null,saved,after->{assertEquals(12,after);return feed;});
+            boolean reusable=!feed.fullResyncRequired()&&feed.items().isEmpty()&&feed.libraryRevision()==20;
+            assertEquals(reusable,result.fromSnapshot());
+            assertEquals(20,result.baselineRevision());
+            assertEquals(reusable?List.of(1):List.of(1,500),limits);
+            assertEquals(reusable?2:1,result.items().size());
+        }
+        var changed=LibraryPager.read((c,n)->new AssetPage(List.of(photo(3,1)),null,20),()->true,null,saved,
+            after->new Changes(List.of(),20,false));
+        assertFalse(changed.fromSnapshot());
+        var cancelled=new java.util.concurrent.atomic.AtomicBoolean(false);
+        assertThrows(CancellationException.class,()->LibraryPager.read((c,n)->new AssetPage(List.of(photo(1,1)),"more",20),
+            ()->!cancelled.get(),null,saved,after->{cancelled.set(true);return new Changes(List.of(),20,false);}));
+    }
+    @Test public void permissionFenceDuringPagingDiscardsOldPagesBeforePublishingAndBoundsRetries()throws Exception{
+        AtomicInteger calls=new AtomicInteger();
+        var result=LibraryPager.read((cursor,limit)->switch(calls.incrementAndGet()){
+            case 1 -> new AssetPage(List.of(photo(1,1)),"continue",10);
+            case 2 -> new AssetPage(List.of(photo(2,2)),null,12);
+            default -> new AssetPage(List.of(photo(2,2)),null,12);
+        },()->true,null,null,after->new Changes(List.of(),12,true));
+        assertEquals(3,calls.get());assertEquals(12,result.baselineRevision());
+        assertEquals(List.of("asset_2"),result.items().stream().map(AssetSummary::assetId).toList());
+        calls.set(0);
+        assertThrows(IllegalStateException.class,()->LibraryPager.read((cursor,limit)->new AssetPage(List.of(photo(calls.incrementAndGet(),1)),
+            cursor==null?"again":null,calls.get()),()->true,null,null,after->new Changes(List.of(),calls.get(),true)));
+        assertEquals(4,calls.get());
+    }
     @Test public void sourceDescriptorUpgradeInvalidatesAnOldSnapshotEvenWithoutMediaChanges()throws Exception{
         AssetSummary old=photo(1,1),fresh=old.withSource("D:\\Photos\\a.jpeg","D:\\Photos",456L);
         var result=LibraryPager.read((cursor,limit)->new AssetPage(List.of(fresh),null,12),()->true,null,new LibraryPager.Snapshot(List.of(old),12));

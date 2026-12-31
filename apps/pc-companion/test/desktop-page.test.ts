@@ -12,6 +12,19 @@ test('app-only edition presents Android controls without an unavailable mini-pro
   for(const id of ['renew','open-organizer','android-direct-download','open-scan-settings'])assert.match(html,new RegExp('id="'+id+'"'))
   assert.doesNotMatch(html,/id="wechat-start"|id="wechat-modal"|\/api\/wechat\//)
 })
+test('paired home keeps both actions ahead of optional codes, without an illustration', () => {
+  const status={service:'ready' as const,host:'192.0.2.1',port:28080,assets:50000,pairedDevices:1,firstRun:false}
+  const html=renderDesktopPage(status,{desktopToken:'fixture',wechat:true})
+  const home=html.slice(html.indexOf('<div data-page="connect">'),html.indexOf('<div data-page="settings"'))
+  assert.match(html,/<h1 id="desktop-title">手机连接<\/h1>/)
+  assert.match(home,/id="renew"[\s\S]*添加手机[\s\S]*id="wechat-start"[\s\S]*显示连接码[\s\S]*id="wechat-entry-code"/)
+  assert.doesNotMatch(home,/id="wechat-entry-code"[^>]+open|id="android-first-pairing"|手机在线/)
+  assert.doesNotMatch(html,/scenery\.png|samples\.png|data:image\//)
+  for (const id of ['open-scan-settings','open-wechat-self-check','download-options','android-direct-download'])
+    assert.equal(home.split('id="'+id+'"').length,2)
+  assert.match(renderDesktopPage({...status,firstRun:true,pairedDevices:0},{wechat:true,qrSvg:'<svg/>'}),/id="wechat-entry-code"[^>]+open/)
+})
+
 test('account selection belongs inside the sync and connection settings card', () => {
   const html=renderDesktopPage({service:'ready',host:'192.168.1.8',port:28080,assets:2,pairedDevices:1,firstRun:false})
   const start=html.indexOf('<section class="settings-card glass" id="sync-connection-section">')
@@ -71,7 +84,7 @@ test('the home scan shortcut opens settings with folder guidance, without choosi
 test('desktop offers the verified APK direct link and two netdisk choices without an embedded installer', () => {
   const html=renderDesktopPage({service:'ready',host:'192.168.1.8',port:28080,assets:2,pairedDevices:1,firstRun:false})
   assert.match(html,/id="android-direct-download"[^>]+data-project="androidDirect"/)
-  assert.match(html,/android-update-test\/MomoCamera-Android-1\.0\.39\.apk/)
+  assert.ok(html.includes('https://github.com/ToStardust/NikkiSync/releases/download/v1.0.48-public-beta.1/MomoCamera-Android-1.0.48.apk'))
   assert.match(html,/夸克网盘 · 下载 App/)
   assert.match(html,/百度网盘 · 下载 App/)
   assert.doesNotMatch(html,/android-installer|导出安卓安装包/)
@@ -209,7 +222,24 @@ test('failed reminders can be dismissed without approving or deleting files',asy
  const calls:{url:string;body:any}[]=[];const failed={...organizerItem('old-failure','changed'),message:'参数版本变化'}
  const ui=mount(async(url,options)=>{calls.push({url,body:JSON.parse(options?.body||'null')});return {ok:true,json:async()=>({items:[organizerItem('still-pending')]})}},undefined,[failed,organizerItem('still-pending')])
  await new Promise(resolve=>setImmediate(resolve));const clear=descendants(ui.element('#organizer-results')).find(node=>node.textContent==='移除失败提示');assert.ok(clear)
- await clear.onclick();assert.deepEqual(calls,[{url:'/api/organizer/dismiss',body:{ids:['old-failure'],allFailures:true}}]);assert.equal(ui.prompts.length,0)
+ await clear.onclick();assert.deepEqual(calls,[{url:'/api/organizer/dismiss',body:{ids:['old-failure']}}]);assert.equal(ui.prompts.length,0)
+})
+test('all failed photos in the visible snapshot are traceable without dismissing unseen results',async()=>{
+ const failed=Array.from({length:42},(_,i)=>({...organizerItem('failure-'+i,'failed'),message:'需核对 '+i+' 号文件'}))
+ const calls:any[]=[]
+ const ui=mount(async(_url,options)=>{calls.push(JSON.parse(options?.body||'null'));return {ok:true,json:async()=>({items:[]})}},undefined,[...failed,organizerItem('done','recycled')])
+ await new Promise(resolve=>setImmediate(resolve))
+ const nodes=descendants(ui.element('#organizer-results'))
+ assert.ok(nodes.some(n=>n.textContent.includes('需核对 0 号文件')))
+ assert.ok(nodes.some(n=>n.textContent.includes('42 项')))
+ assert.match(ui.element('#organizer-note').textContent,/已回收 1 张/)
+ assert.equal(ui.element('#open-organizer').disabled,false)
+ assert.match(ui.element('#open-organizer').textContent,/42 项未完成/)
+ const completed=descendants(ui.element('#organizer-completed'))
+ assert.ok(completed.some(n=>n.textContent.includes('Photos/done.jpeg')&&n.textContent.includes('Videos/done.mp4')))
+ assert.ok(completed.every(n=>!n.textContent.includes('全选并移入回收站')))
+ await nodes.find(n=>n.textContent==='移除失败提示').onclick()
+ assert.equal(calls.length,1);assert.deepEqual(new Set(calls[0].ids),new Set(failed.map(item=>item.id)));assert.equal(calls[0].allFailures,undefined)
 })
 test('cancelled Mini Program requests remain visible as reminders without entering the approval queue',async()=>{
  const calls:{url:string;body:unknown}[]=[]
@@ -467,6 +497,77 @@ test('hidden desktop stops status requests and refreshes immediately when restor
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(requests, 1)
   assert.equal(ui.element('#desktop-assets').textContent, '12')
+})
+
+test('WeChat C02 guidance offers a read-only check from the entry and the QR without changing App-only controls', async()=>{
+  const status={service:'ready' as const,host:'192.168.1.8',port:28080,assets:12,pairedDevices:0,firstRun:true}
+  const html=renderDesktopPage(status,{desktopToken:'fixture',wechat:true})
+  for(const id of ['open-wechat-self-check','wechat-connection-help','wechat-self-check','self-check-refresh','self-check-export'])
+    assert.ok(html.includes('id="'+id+'"'),id)
+  assert.doesNotMatch(html,/如果提示 C02，请到.*一键检查并修复/)
+  assert.doesNotMatch(renderDesktopPage(status,{desktopToken:'fixture',wechat:false}),/id="wechat-self-check"|id="open-wechat-self-check"/)
+  const messages:string[]=[]
+  const ui=mount(async()=>({ok:true,json:async()=>status}),{postMessage:(m:{type:string})=>messages.push(m.type),addEventListener(){}})
+  messages.length=0
+  await ui.element('#open-wechat-self-check').onclick!()
+  assert.equal(ui.element('.self-check').open,true)
+  assert.match(ui.element('#wechat-self-check').textContent,/未提供/)
+  await ui.element('#self-check-refresh').onclick!()
+  assert.deepEqual(messages,['checkNetworkConflicts'])
+  ui.element('#self-check-export').click();ui.element('#export-connection-diagnostics').click()
+  assert.deepEqual(messages,['checkNetworkConflicts','exportConnectionDiagnostics'])
+})
+
+test('desktop checks separate configured ports, shared routing and session state without exposing untrusted details',async()=>{
+  let status:Record<string,unknown>={host:'10.1.2.3',port:28080,assets:1,pairedDevices:1}
+  let online=true
+  const ui=mount(async()=>({ok:online,json:async()=>status}))
+  const summary=async(fields:Record<string,unknown>)=>{
+    status={...status,...fields};await ui.poll()
+    const text=ui.element('#wechat-self-check').textContent
+    assert.doesNotMatch(text,/10\.1\.2\.3|private|98765|已放行|已阻止/)
+    return text
+  }
+  assert.match(await summary({miniProgramPort:28080,miniProgramState:'waiting'}),/共用.*28080.*未提供/)
+  assert.match(await summary({miniProgramTcpConnections:0}),/尚未.*流量/)
+  assert.match(await summary({miniProgramTcpConnections:1}),/已收到.*未确认/)
+  assert.match(await summary({miniProgramState:'connected'}),/已连接/)
+  assert.match(await summary({miniProgramState:'disconnected'}),/重试连接/)
+  assert.match(await summary({miniProgramState:'expired'}),/过期.*新/)
+  assert.match(await summary({miniProgramState:'waiting',miniProgramPort:28081}),/独立.*28081/)
+  assert.match(await summary({port:28081,miniProgramPort:28082}),/独立.*28082/)
+  assert.match(await summary({miniProgramPort:98765,miniProgramState:'private-token'}),/无法确认/)
+  online=false;assert.match(await summary({}),/恢复同步服务/)
+})
+
+test('a Wi-Fi handoff distinguishes a running service without LAN, a stale QR and a recovered session',async()=>{
+  const status={service:'ready',assets:5,pairedDevices:2,port:28080,miniProgramPort:28080,miniProgramState:'waiting',
+    host:'',lanAvailable:false,miniProgramAddressMatch:false}
+  const ui=mount(async()=>({ok:true,json:async()=>status}))
+  await ui.poll()
+  assert.match(ui.element('#desktop-status-text').textContent,/局域网/)
+  assert.match(ui.element('#connection-self-check').textContent,/运行中.*热点/)
+  assert.equal(ui.element('#restart-sync-service').hidden,true)
+  assert.equal(ui.element('#renew').disabled,true)
+  assert.equal(ui.element('#android-paired').hidden,true)
+  status.host='192.168.10.3';status.lanAvailable=true;await ui.poll()
+  assert.match(ui.element('#wechat-self-check').textContent,/当前地址.*新连接码/)
+  assert.doesNotMatch(ui.element('#wechat-self-check').textContent,/192\.168/)
+  assert.equal(ui.element('#renew').disabled,false)
+  status.miniProgramState='connected';await ui.poll()
+  assert.match(ui.element('#wechat-self-check').textContent,/已连接/)
+})
+
+test('a stalled self-check releases its refresh button and a later poll can recover',async()=>{
+  let ready=false
+  const ui=mount(async(_url,options)=>ready?{ok:true,json:async()=>({port:28080,miniProgramPort:28081,assets:3,pairedDevices:0})}:
+    new Promise((_r,reject)=>options?.signal?.addEventListener('abort',()=>reject(new Error('private-address')))))
+  const running=ui.element('#self-check-refresh').onclick!()
+  assert.equal(ui.element('#self-check-refresh').disabled,true)
+  ui.expireRequests();await running
+  assert.equal(ui.element('#self-check-refresh').disabled,false)
+  assert.doesNotMatch(ui.element('#connection-self-check').textContent,/private-address/)
+  ready=true;await ui.poll();assert.match(ui.element('#wechat-self-check').textContent,/28081/)
 })
 
 test('closing Android pairing clears its code and ignores a late QR response', async () => {

@@ -70,6 +70,11 @@ public final class NikkiSyncClient {
         return page;
     }
 
+    /** Existing v1 filter. Observe only the journal until the page has been reconciled. */
+    public AssetPage changedAssets(long after,int limit) throws Exception {
+        return JsonCodec.assetPage(http.json("GET","/v1/assets?limit="+limit+"&afterRevision="+after+"&includeDeleted=true"));
+    }
+
     public org.json.JSONArray syncOrganizer(org.json.JSONArray items)throws Exception {
         byte[] body=new JSONObject().put("items",items).toString().getBytes(StandardCharsets.UTF_8);
         return new JSONObject(SignedHttpClient.readUtf8(http.open("POST","/v1/organizer/sync",body,true))).getJSONArray("items");
@@ -109,11 +114,13 @@ public final class NikkiSyncClient {
     }
 
     public Changes changes(long after) throws Exception {
+        return changes(after,()->true);
+    }
+
+    public Changes changes(long after,java.util.function.BooleanSupplier current) throws Exception {
         Changes changes=JsonCodec.changes(http.json("GET", "/v1/changes?after=" + after));
-        if(details!=null) {
-            if(changes.fullResyncRequired()) details.clear();
-            else for(var change:changes.items()) details.observe(change.assetId(),change.revision());
-        }
+        if(!current.getAsBoolean())throw new java.util.concurrent.CancellationException("Library session changed");
+        if(details!=null)details.apply(changes);
         return changes;
     }
 

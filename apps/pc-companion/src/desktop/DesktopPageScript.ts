@@ -25,7 +25,7 @@ ${organizerScript}
     else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}
   });
 
-  const headings={connect:['暖暖相册','电脑里的风景与穿搭，在手机上慢慢欣赏。'],settings:['同步设置','管理这台电脑的连接与启动偏好。'],organizer:['最近删除','核对手机整理的照片，确认后移入电脑回收站。'],inspiration:['灵感库','收藏喜欢的染色码、搭配码和穿搭参考图。'],about:['关于','版本、更新与项目仓库。']};
+  const headings={connect:['手机连接',''],settings:['同步设置','管理这台电脑的连接与启动偏好。'],organizer:['最近删除','核对手机整理的照片，确认后移入电脑回收站。'],inspiration:['灵感库','收藏喜欢的染色码、搭配码和穿搭参考图。'],about:['关于','版本、更新与项目仓库。']};
   const navigation=[...document.querySelectorAll('[data-view]')];
   let desktopView='connect';
   function showDesktopView(view){
@@ -45,7 +45,7 @@ ${organizerScript}
   document.querySelector('#self-check-scan-settings').onclick=()=>document.querySelector('#open-scan-settings').click();
 
   const bridge=window.chrome?.webview,autostart=document.querySelector('#autostart');
-  const diagnosticButtons=[document.querySelector('#export-connection-diagnostics'),document.querySelector('#pairing-export-diagnostics'),document.querySelector('#about-export-diagnostics')];
+  const diagnosticButtons=[document.querySelector('#export-connection-diagnostics'),document.querySelector('#pairing-export-diagnostics'),document.querySelector('#about-export-diagnostics'),document.querySelector('#self-check-export')];
   let diagnosticBusy=false;
   for(const button of diagnosticButtons){button.disabled=!bridge;button.onclick=()=>{if(!bridge||diagnosticBusy)return;diagnosticBusy=true;for(const item of diagnosticButtons)item.disabled=true;bridge.postMessage({type:'exportConnectionDiagnostics'});};}
   const sendDiagnostics=document.querySelector('#send-support-diagnostics');
@@ -69,6 +69,11 @@ ${organizerScript}
   conflictButtons();
   if(!bridge)document.querySelector('#network-conflict-note').textContent='请在 Windows 助手中检查和修复连接权限。';
   if(!bridge)document.querySelector('#network-authorization-note').textContent='请在 Windows 应用内点击“允许手机连接”完成网络授权。';
+  const conflictSummary=document.querySelector('#self-check-conflicts');
+  if(!bridge){
+    document.querySelector('#permission-self-check').textContent='请在 Windows 助手中检查本地网络权限。';
+    conflictSummary.textContent='此窗口无法检查 Windows 冲突规则。';
+  }
   const updates=document.querySelector('#check-updates'),updateDot=document.querySelector('#about-update-dot');
   updates.disabled=!bridge;
   if(!bridge)document.querySelector('#desktop-update-note').textContent='可从夸克或百度网盘下载新版；一键更新请在 Windows 助手内使用。';
@@ -91,6 +96,11 @@ ${organizerScript}
       conflictBusy=!!event.data.busy;if(typeof event.data.canRepair==='boolean')conflictAllowed=event.data.canRepair;
       conflictButtons();
       if(typeof event.data.message==='string')document.querySelector('#network-conflict-note').textContent=event.data.message;
+      const count=event.data.conflictCount;
+      conflictSummary.textContent=conflictBusy?'正在处理连接权限，请稍候。':
+        count===0?'未发现当前后台的冲突阻止规则。仍需确认手机与电脑可以互相访问。':
+        Number.isSafeInteger(count)&&count>0?'检测到 '+count+' 条当前后台的冲突阻止规则。请点「检查连接权限」查看详情。':
+        '无法确认冲突规则，请在「同步设置」查看检查结果。';
     }
     if(event.data?.type==='networkAuthorization'){
       authorizationBusy=!!event.data.busy;conflictButtons();
@@ -127,6 +137,12 @@ ${organizerScript}
   const modal=document.querySelector('#modal'),qr=document.querySelector('#modal-qr'),message=document.querySelector('#pairing-message');
   const renew=document.querySelector('#renew'),retry=document.querySelector('#pairing-retry'),pairingHelp=document.querySelector('#pairing-help'),close=document.querySelector('#close');
   const selfCheck=document.querySelector('.self-check');
+  document.querySelector('#download-options').onclick=()=>{
+    const guide=document.querySelector('.first-use-guide');
+    guide.open=true;guide.scrollIntoView?.({block:'start'});document.querySelector('#android-direct-download').focus();
+  };
+  const quickCheck=document.querySelector('#quick-check');
+  if(quickCheck)quickCheck.onclick=()=>{selfCheck.open=true;selfCheck.scrollIntoView?.({block:'start'});refreshCheck.focus();};
   let generation=0;
   function dismiss(){generation++;qr.replaceChildren();message.textContent='';pairingHelp.hidden=true;renew.disabled=false;window.nikkiDesktop.closeDialog(modal);}
   async function pair(){
@@ -149,14 +165,48 @@ ${organizerScript}
   const restartService=document.querySelector('#restart-sync-service'),serviceNote=document.querySelector('#sync-service-note');
   restartService.hidden=true;serviceNote.hidden=true;
   restartService.onclick=()=>{if(!bridge||restartService.disabled)return;restartService.disabled=true;serviceNote.textContent='正在重新启动同步服务，配对与照片记录会保留…';bridge.postMessage({type:'restartSyncService'});};
+  const wechatCheck=document.querySelector('#wechat-self-check'),refreshCheck=document.querySelector('#self-check-refresh');
+  function wechatHealth({port,miniProgramPort:mini,miniProgramState:state,miniProgramTcpConnections:count,miniProgramAddressMatch:match,lanAvailable}){
+    if(lanAvailable===false)return '电脑暂时没有局域网地址。请先连接 Wi-Fi 或手机热点，再检查微信连接码。';
+    if(mini===undefined)return '当前后台未提供小程序端口。请确认使用兼容小程序的助手，并查看微信连接码。';
+    if(!Number.isInteger(port)||port<1||port>65535||(mini!==port&&mini!==(port===28081?28082:28081)))
+      return '无法确认小程序端口。请检查是否同时运行了多个版本的助手。';
+    const prefix=mini===port?'与安卓共用 TCP '+port+'。':'配置为独立 TCP '+mini+'。';
+    if(match===false&&(state==='waiting'||state==='disconnected'))
+      return prefix+'当前地址不在此连接码中。若换网后连不上，请在电脑生成新连接码再扫码。';
+    switch(state){
+      case 'idle': return prefix+'请先点击「微信下载照片」生成连接码。';
+      case 'starting': return prefix+'正在准备连接码，请稍候。';
+      case 'connected': return prefix+'小程序已连接。';
+      case 'disconnected': return prefix+'会话已暂停，请在小程序点「重试连接」。';
+      case 'expired': return prefix+'连接已过期，请生成新连接码。';
+      case 'closed': return prefix+'连接已结束，请生成新连接码。';
+      case 'error': return prefix+'连接启动失败。请检查局域网和端口占用，再生成新连接码。';
+    }
+    if(mini!==port)return prefix+(state==='waiting'?'正在等待扫码。':'当前后台未提供会话状态。')+'可保存诊断包检查本机监听情况。';
+    if(count===0)return prefix+'尚未收到小程序流量，请检查微信权限和所在网络。';
+    if(Number.isSafeInteger(count)&&count>0)return prefix+'已收到小程序流量，尚未确认会话。请确认使用当前连接码。';
+    return prefix+'当前后台未提供流量计数，请核对手机提示和当前连接码。';
+  }
   let polling=false,disposed=false,wasServiceOnline=true;
   const updateStatus=async()=>{
     if(polling||disposed||document.hidden)return;polling=true;
+    refreshCheck.disabled=true;
+    const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),3500);
     try{
-      const response=await fetch('/api/status');if(!response.ok)throw new Error();
+      const response=await fetch('/api/status',{signal:controller.signal});if(!response.ok)throw new Error();
       const status=await response.json();if(disposed)return;
+      if(wechatCheck)wechatCheck.textContent=wechatHealth(status);
       document.querySelector('#desktop-assets').textContent=String(status.assets);
       document.querySelector('#desktop-devices').textContent=String(status.pairedDevices);
+      if(status.lanAvailable===false){
+        document.querySelector('#desktop-address').textContent='等待网络连接';
+        document.querySelector('#desktop-status-text').textContent='等待局域网连接';
+        document.querySelector('#desktop-status').dataset.state='offline';
+        document.querySelector('#connection-self-check').textContent='电脑同步服务运行中，暂未找到局域网地址。请连接 Wi-Fi、网线或手机热点。恢复网络后可重新扫码。';
+        restartService.hidden=true;serviceNote.hidden=true;wasServiceOnline=true;
+        clearPairingDisplay();return;
+      }
       document.querySelector('#desktop-address').textContent=status.host+':'+status.port;
       document.querySelector('#desktop-status-text').textContent='同步服务运行中';
       document.querySelector('#desktop-status').dataset.state='ready';
@@ -164,17 +214,33 @@ ${organizerScript}
       document.querySelector('#connection-self-check').textContent='电脑同步服务正在运行。请继续确认手机与电脑在同一局域网；若仍超时，检查 Windows 权限和设备隔离。';
       restartService.hidden=true;serviceNote.hidden=true;restartService.disabled=false;renew.disabled=false;
       const first=document.querySelector('#android-first-pairing'),paired=document.querySelector('#android-paired');
-      if(status.pairedDevices>0){if(first){first.hidden=true;first.querySelector('.qr')?.replaceChildren();}paired.hidden=false;}
+      if(status.pairedDevices>0){if(first&&!first.hidden){renew.textContent='添加手机';first.hidden=true;first.querySelector('.qr')?.replaceChildren();}paired.hidden=false;}
       else if(!first||first.hidden)paired.hidden=true;
     }catch{
       if(!disposed){document.querySelector('#desktop-status-text').textContent='同步服务暂不可用';document.querySelector('#desktop-status').dataset.state='offline';
         document.querySelector('#connection-self-check').textContent='电脑同步服务暂不可用。点击上方“重启同步服务”，恢复后再让手机重试连接。';
-        document.querySelector('#android-paired').hidden=true;const first=document.querySelector('#android-first-pairing');if(first){first.hidden=true;first.querySelector('.qr')?.replaceChildren();}
-        generation++;qr.replaceChildren();renew.disabled=true;restartService.hidden=false;restartService.disabled=!bridge;serviceNote.hidden=false;
+        if(wechatCheck)wechatCheck.textContent='请先恢复同步服务，再检查微信连接。';
+        clearPairingDisplay();restartService.hidden=false;restartService.disabled=!bridge;serviceNote.hidden=false;
         if(wasServiceOnline&&desktopView==='connect'){selfCheck.open=true;selfCheck.scrollIntoView?.({block:'center'});}
         wasServiceOnline=false;
       }
-    }finally{polling=false;}
+    }finally{clearTimeout(timeout);polling=false;refreshCheck.disabled=false;}
+  };
+  function clearPairingDisplay(){
+    document.querySelector('#android-paired').hidden=true;const first=document.querySelector('#android-first-pairing');
+    if(first){first.hidden=true;first.querySelector('.qr')?.replaceChildren();}
+    generation++;qr.replaceChildren();renew.disabled=true;
+    if(!modal.hidden){message.textContent='暂时无法生成二维码。请检查局域网和同步服务后再试。';pairingHelp.hidden=false;retry.hidden=false;}
+  }
+  const openCheck=document.querySelector('#open-wechat-self-check');
+  if(openCheck)openCheck.onclick=()=>{
+    showDesktopView('connect');selfCheck.open=true;selfCheck.scrollIntoView?.({block:'start'});wechatCheck?.focus();
+    return updateStatus();
+  };
+  refreshCheck.onclick=()=>{
+    if(refreshCheck.disabled)return;
+    if(bridge&&!conflictBusy&&!authorizationBusy)bridge.postMessage({type:'checkNetworkConflicts'});
+    return updateStatus();
   };
   const timer=setInterval(async()=>{await updateStatus();if(desktopView==='settings'&&!document.hidden&&!disposed)await loadExtraDirectories();if(desktopView==='inspiration'&&!document.hidden&&!disposed)maybeRefreshInspiration();},2000);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)void updateStatus();});

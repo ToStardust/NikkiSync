@@ -1,12 +1,13 @@
 export const temporaryNetworkHtml=`<section class="settings-card glass" id="temporary-network"><h2>临时组网</h2><p class="hint">同一 Wi-Fi 仍无法连接、校园网隔离设备时，可让电脑开热点，手机直接连接电脑。需要电脑支持 Windows 移动热点。</p><div class="about-actions"><button id="start-hotspot" class="primary">开启临时热点</button><button id="stop-hotspot" class="secondary">结束临时组网</button><button id="hotspot-settings" class="secondary">打开系统热点设置</button></div><p id="hotspot-note" class="hint" role="status">开启后按显示的网络名称连接手机 Wi-Fi，再回到 App 扫描电脑配对码。仅首次配对需扫码。使用完请结束临时组网；连接可能中断原有 Wi-Fi。</p><p id="hotspot-credentials" class="hint" style="white-space:pre-wrap"></p></section>`;
 export const organizerCss=`
+.organizer-receipt{white-space:pre-line;overflow-wrap:anywhere}
 .organizer-indicator{margin-top:20px;justify-content:space-between}.organizer-badge{margin-left:auto;min-width:22px;padding:1px 6px;border-radius:20px;background:var(--primary);font-size:11px;text-align:center}
 .organizer-intro{padding:20px 24px;border-radius:22px;margin-bottom:20px}.organizer-intro p{font-size:12px;line-height:1.9;color:var(--secondary)}.organizer-intro h2{font-size:16px;margin-bottom:8px}
 .organizer-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-top:14px}.organizer-toolbar button{min-height:42px}.organizer-toolbar p{flex:1;min-width:180px;margin:0}.organizer-results{margin-bottom:16px;padding:14px 20px;border-radius:18px;font-size:12px;color:var(--secondary)}.organizer-results summary{cursor:pointer}.organizer-results p{line-height:1.7;overflow-wrap:anywhere;margin-top:8px}
 .organizer-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px;align-items:start}
 .organizer-tile{min-width:0;border-radius:18px;overflow:hidden;background:var(--surface);border:1px solid var(--border)}.organizer-picture{position:relative;aspect-ratio:1;background:var(--tint);display:grid;place-items:center;color:var(--secondary);overflow:hidden}.organizer-picture img{width:100%;height:100%;object-fit:cover;position:absolute;inset:0}.organizer-state{position:absolute;bottom:10px;left:10px;right:10px;padding:6px 10px;border-radius:16px;background:#fffcf7dd;backdrop-filter:blur(12px);font-size:11px;color:var(--accent-dark)}.organizer-body{padding:12px}.organizer-body strong{font-size:12px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.organizer-body .hint{font-size:11px;line-height:1.6;margin:6px 0}.organizer-body details{font-size:11px;color:var(--secondary);margin:10px 0}.organizer-body summary{cursor:pointer}.organizer-body details p{overflow-wrap:anywhere;margin-top:6px}.organizer-actions{display:flex;flex-wrap:wrap;gap:6px}.organizer-actions button{flex:1;min-height:36px;padding:8px;font-size:11px}.organizer-empty{padding:50px 20px;text-align:center;color:var(--secondary)}
 `;
-export const organizerHtml=`<section id="organizer-panel"><div class="organizer-intro glass"><h2>手机整理 · 最近删除 <span id="organizer-count"></span></h2><p>手机标记 → 电脑确认 → 手机在线核对后移入回收站。可从 Windows 回收站恢复，手机已保存照片不受影响。</p><p>小程序请保持在前台连接。断线或换新码后，尚未执行的申请会取消，原因可在下方查看。App 新版整批核对完成后可关闭 App，电脑继续处理。开始回收后请从 Windows 回收站恢复。</p><div class="organizer-toolbar"><button id="organizer-approve-all" class="primary" disabled>全选并移入回收站</button><p id="organizer-availability"></p></div><p id="organizer-note" role="status" aria-live="polite"></p></div><details id="organizer-results" class="organizer-results glass" hidden></details><details id="organizer-cancellations" class="organizer-results glass" hidden></details><div id="organizer-list" class="organizer-grid"></div></section>`;
+export const organizerHtml=`<section id="organizer-panel"><div class="organizer-intro glass"><h2>手机整理 · 最近删除 <span id="organizer-count"></span></h2><p>手机标记 → 电脑确认 → 手机在线核对后移入回收站。可从 Windows 回收站恢复，手机已保存照片不受影响。</p><p>小程序请保持在前台连接。断线或换新码后，尚未执行的申请会取消，原因可在下方查看。App 新版整批核对完成后可关闭 App，电脑继续处理。开始回收后请从 Windows 回收站恢复。</p><div class="organizer-toolbar"><button id="organizer-approve-all" class="primary" disabled>全选并移入回收站</button><p id="organizer-availability"></p></div><p id="organizer-note" role="status" aria-live="polite"></p></div><details id="organizer-results" class="organizer-results glass" hidden></details><details id="organizer-completed" class="organizer-results glass" hidden></details><details id="organizer-cancellations" class="organizer-results glass" hidden></details><div id="organizer-list" class="organizer-grid"></div></section>`;
 export const organizerScript=`
 (()=>{
 const list=document.querySelector('#organizer-list'),note=document.querySelector('#organizer-note');if(!list)return;
@@ -25,15 +26,19 @@ function previewUrl(item){
  const entry={url:null,promise:null};entry.promise=fetch('/api/organizer/preview?id='+encodeURIComponent(item.id),{headers:{'x-nikkisync-desktop-token':token}}).then(response=>{if(!response.ok)throw Error();return response.blob();}).then(blob=>{if(previewCache.get(key)!==entry)throw Error();entry.url=URL.createObjectURL(blob);return entry.url;}).catch(error=>{if(previewCache.get(key)===entry)previewCache.delete(key);throw error;});previewCache.set(key,entry);return entry.promise;
 }
 function updateControls(){bulk.disabled=busy||preparingOnline()||!eligible().length;for(const update of controls)update();}
-function renderReminders(section,records,title,description,buttonText,allFailures=false){
+function renderReminders(section,records,title,description,buttonText){
  section.replaceChildren();section.hidden=!records.length;if(!records.length)return;
  const summary=document.createElement('summary');summary.textContent=title;section.append(summary);
- for(const item of records){const line=document.createElement('p');line.textContent=(item.files[0]?.name||'照片')+'：'+item.message;section.append(line);}
+ for(const item of records){
+  const line=document.createElement('p');line.className='organizer-receipt';
+  const names=item.state==='recycled'?item.files.map(file=>(file.folder?file.folder+'/':'')+file.name).join('、'):item.files[0]?.name;
+  line.textContent=(names||'照片')+' · '+item.message;section.append(line);
+ }
  const help=document.createElement('p');help.textContent=description;section.append(help);
  const clear=document.createElement('button');clear.className='secondary';clear.textContent=buttonText;
  clear.onclick=async()=>{
   if(busy)return;busy=true;revision++;updateControls();
-  try{render(await request('/dismiss',{ids:records.map(item=>item.id),...(allFailures?{allFailures:true}:{})}));}
+  try{render(await request('/dismiss',{ids:records.map(item=>item.id)}));}
   catch{note.textContent='未能移除提示，请稍后重试。';}
   finally{busy=false;updateControls();}
  };
@@ -46,11 +51,15 @@ bulk.textContent=preparing?'正在核对关联文件（'+preparing+' 张）':rea
 const verified=processing>0&&pending.filter(item=>processingStates.includes(item.state)).every(item=>item.batchVerified);
 availability.textContent=preparing?'正在核对 '+preparing+' 张照片的关联文件，全部核对完成后可一键确认。':ready?'可确认 '+ready+' 张'+(offline?' · '+offline+' 张等待手机连接':''):(processing?'正在处理 '+processing+' 张，'+(verified?'本批已核对，无需继续保持手机连接。':'请保持手机 App 打开，无需重复点击。'):offline?'请先打开手机 App 并连接当前电脑，再确认删除。':confirming?'已确认的照片正在等待手机核对，请保持 App 打开。':'暂无可确认的待删除照片。');
 note.textContent=pending.length?'剩余 '+pending.length+' 张'+(processing?' · 其中 '+processing+' 张正在核对或移入回收站':'')+' · 结果自动更新。':'暂无待确认的删除记录。';
-const indicator=document.querySelector('#open-organizer');indicator.disabled=!pending.length;indicator.textContent=pending.length?'待删除 '+pending.length+' 张 · 前往核对 →':'暂无待删除照片';
 const badge=document.querySelector('#organizer-nav-count');badge.hidden=!pending.length;badge.textContent=String(pending.length);
 // Terminal records are reminders, never approval tiles.
-const failures=value.items.filter(item=>['failed','changed'].includes(item.state)).slice(-10).reverse();
-renderReminders(results,failures,'有 '+failures.length+' 项未完成处理 · 展开查看原因','失败项不会自动再删。重新同步后可在手机重新选择；移除提示只整理记录，不会删除照片。','移除失败提示',true);
+const failures=value.items.filter(item=>['failed','changed'].includes(item.state)).reverse();
+const recycled=value.items.filter(item=>item.state==='recycled').reverse();
+const indicator=document.querySelector('#open-organizer');indicator.disabled=!pending.length&&!failures.length&&!recycled.length;
+indicator.textContent=pending.length?'待删除 '+pending.length+' 张 · 前往核对 →':failures.length?failures.length+' 项未完成 · 查看结果 →':recycled.length?'已回收 '+recycled.length+' 张 · 查看结果 →':'暂无待删除照片';
+if(recycled.length||failures.length)note.textContent+=' 最近记录中已回收 '+recycled.length+' 张，未完成 '+failures.length+' 张。';
+renderReminders(results,failures,'有 '+failures.length+' 项未完成处理 · 展开查看原因和文件结果','请先核对原位置与电脑回收站，再重新同步和选择。不会自动重试。移除提示只整理当前显示的记录。','移除失败提示');
+renderReminders(document.querySelector('#organizer-completed'),recycled,'已回收 '+recycled.length+' 张 · 展开查看关联文件','如需恢复，请打开 Windows 回收站。移除提示不影响回收站中的文件。','移除已回收提示');
 const ended=value.items.filter(item=>item.sessionCancelled).slice(-10).reverse();
 renderReminders(cancellations,ended,'最近 '+ended.length+' 项小程序删除申请因连接结束而取消','如需删除，请在新连接里重新选择照片并提交申请。','移除取消提示');
 const shown=pending;

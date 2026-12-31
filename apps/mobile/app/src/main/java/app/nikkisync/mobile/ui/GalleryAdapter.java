@@ -41,12 +41,29 @@ public final class GalleryAdapter extends RecyclerView.Adapter<RecyclerView.View
     private final ImageLoader images;
     private final Supplier<NikkiSyncClient> client;
     private final Listener listener;
-    private final List<Row> rows = new ArrayList<>();
-    private final List<AssetSummary> items = new ArrayList<>();
+    private List<Row> rows = List.of();
+    private List<AssetSummary> items = List.of();
     private Set<String> recentIds = Set.of();
     private final Set<String> selected = new HashSet<>();
+    private java.util.Map<String,Integer> positions = java.util.Map.of();
+    // Positions are rebuilt with the projection. Only the UI thread owns the selected counts.
+    private final android.util.SparseIntArray groupCounts = new android.util.SparseIntArray();
     private boolean singleAdjustDispatch;
     private boolean groupSelectionEnabled;
+    // Explicit entry keeps the check targets visible before the first mark.
+    private boolean picking;
+    public boolean isPicking(){return picking||!selected.isEmpty();}
+    public int visibleCount(){return items.size();}
+    public void beginPicking(){
+        picking=true;
+        notifyItemRangeChanged(0,rows.size(),SELECTION);
+        listener.onSelectionChanged();
+    }
+    public void resetPicks(){
+        endRangeSelection();
+        selected.clear();groupCounts.clear();
+        beginPicking();
+    }
     private Set<String> rangeStartSelection;
     private int rangeAnchor = -1, rangeEnd = -1;
     private boolean rangeSelect;
@@ -68,19 +85,56 @@ public final class GalleryAdapter extends RecyclerView.Adapter<RecyclerView.View
     public void setItems(List<AssetSummary> next, Set<String> recent) {
         Set<String> nextRecent = recent == null ? Set.of() : Set.copyOf(recent);
         if (items.equals(next) && recentIds.equals(nextRecent)) return;
-        endRangeSelection();
-        items.clear();
-        items.addAll(next);
-        recentIds = nextRecent;
-        rows.clear();
-        for (GalleryVersionGroups.Group group : GalleryVersionGroups.group(next, recentIds)) {
-            rows.add(Row.header(group));
-            for (AssetSummary asset : group.items()) rows.add(Row.photo(asset));
+        show(prepare(next,nextRecent),null);
+    }
+
+    /** Detached data only. No RecyclerView or selection access on the worker. */
+    public static final class Prepared {
+        private final List<AssetSummary> items;
+        private final Set<String> recent;
+        private final List<Row> rows;
+        private final java.util.Map<String,Integer> positions;
+        private Prepared(List<AssetSummary> next,Set<String> recent){
+            this.items=List.copyOf(next);
+            this.recent=Set.copyOf(recent);
+            rows=new ArrayList<>(next.size()+16);
+            positions=new java.util.HashMap<>(next.size()*4/3+1);
+            for(var group:GalleryVersionGroups.group(next,recent)){
+                int header=rows.size();
+                rows.add(Row.header(group));
+                for(var asset:group.items()){
+                    positions.put(asset.assetId(),rows.size());
+                    rows.add(Row.photo(asset,header));
+                }
+            }
         }
-        Set<String> available = new HashSet<>();
-        for (AssetSummary item : next) available.add(item.assetId());
-        selected.retainAll(available);
+    }
+    public static Prepared prepare(List<AssetSummary> next,Set<String> recent){return new Prepared(next,recent);}
+
+    public void show(Prepared next,RecyclerView grid){
+        if(items.equals(next.items)&&recentIds.equals(next.recent))return;
+        int anchor=-1,offset=0;
+        var layout=grid!=null&&grid.getLayoutManager() instanceof androidx.recyclerview.widget.GridLayoutManager manager?manager:null;
+        if(layout!=null&&layout.findFirstVisibleItemPosition()>0){
+            int last=layout.findLastVisibleItemPosition();
+            for(int i=layout.findFirstVisibleItemPosition();i<=last;i++){
+                if(!isPhoto(i))continue;
+                Integer target=next.positions.get(rows.get(i).asset.assetId());
+                View view=layout.findViewByPosition(i);
+                if(target==null||view==null)continue;
+                anchor=target;
+                offset=layout.getDecoratedTop(view)-grid.getPaddingTop();
+                break;
+            }
+        }
+        endRangeSelection();
+        items=next.items;recentIds=next.recent;rows=next.rows;positions=next.positions;
+        selected.retainAll(positions.keySet());
+        groupCounts.clear();
+        for(String id:selected)updateGroup(positions.get(id),1,false);
+        if(items.isEmpty())picking=false;
         notifyDataSetChanged();
+        if(anchor>=0)layout.scrollToPositionWithOffset(anchor,offset);
     }
 
     public boolean isHeader(int position) {
@@ -88,13 +142,27 @@ public final class GalleryAdapter extends RecyclerView.Adapter<RecyclerView.View
     }
 
     public int selectedCount() { return selected.size(); }
+    /** The laid-out rows only. Exclude version headers, videos and off-screen RecyclerView prefetch. */
+    public List<AssetSummary> onScreen(RecyclerView grid){
+        if(grid.getAdapter()!=this||!(grid.getLayoutManager() instanceof androidx.recyclerview.widget.GridLayoutManager layout))
+            return List.of();
+        int first=layout.findFirstVisibleItemPosition(),last=layout.findLastVisibleItemPosition();
+        if(first<0||last<first)return List.of();
+        var visible=new ArrayList<AssetSummary>();
+        for(int i=first;i<=last&&i<rows.size();i++){
+            var asset=rows.get(i).asset;
+            if(asset!=null&&!asset.isVideo())visible.add(asset);
+        }
+        return visible;
+    }
     public boolean isPhoto(int position) {
         return position >= 0 && position < rows.size() && rows.get(position).asset != null;
     }
     public boolean beginRangeSelection(int position) {
-        if (!isPhoto(position) || !hasSelection()) return false;
+        if (!isPhoto(position) || !isPicking()) return false;
         rangeStartSelection = new HashSet<>(selected);
-        rangeAnchor = rangeEnd = position;
+        rangeAnchor = position;
+        rangeEnd = -1;
         rangeSelect = !selected.contains(rows.get(position).asset.assetId());
         extendRangeSelection(position);
         return true;
@@ -102,13 +170,17 @@ public final class GalleryAdapter extends RecyclerView.Adapter<RecyclerView.View
     public void extendRangeSelection(int position) {
         if (rangeAnchor < 0 || !isPhoto(position)) return;
         int first = Math.min(rangeAnchor, position), last = Math.max(rangeAnchor, position);
-        int dirtyFirst = Math.min(first, rangeEnd), dirtyLast = Math.max(last, rangeEnd);
+        if (position == rangeEnd) return;
+        int dirtyFirst = rangeEnd<0 ? position : Math.min(position,rangeEnd);
+        int dirtyLast = rangeEnd<0 ? position : Math.max(position,rangeEnd);
+        if(rangeEnd>=0&&dirtyFirst>=rangeAnchor)dirtyFirst++;
+        if(rangeEnd>=0&&dirtyLast<=rangeAnchor)dirtyLast--;
         boolean wasEmpty = selected.isEmpty();
         for (int i = dirtyFirst; i <= dirtyLast; i++) {
             if (!isPhoto(i)) continue;
             String id = rows.get(i).asset.assetId();
             boolean checked = i >= first && i <= last ? rangeSelect : rangeStartSelection.contains(id);
-            if (checked) selected.add(id); else selected.remove(id);
+            if(checked?selected.add(id):selected.remove(id))updateGroup(i,checked?1:-1,true);
         }
         rangeEnd = position;
         if (wasEmpty != selected.isEmpty()) notifyItemRangeChanged(0, rows.size(), SELECTION);
@@ -119,12 +191,23 @@ public final class GalleryAdapter extends RecyclerView.Adapter<RecyclerView.View
         rangeAnchor = rangeEnd = -1;
         rangeStartSelection = null;
     }
-    private void toggleGroup(GalleryVersionGroups.Group group) {
-        boolean all = group.items().stream().allMatch(this::isSelected);
+    private void updateGroup(int photo,int delta,boolean notify){
+        int header=rows.get(photo).header;
+        int before=groupCounts.get(header),after=before+delta;
+        if(after==0)groupCounts.delete(header);else groupCounts.put(header,after);
+        int total=rows.get(header).group.items().size();
+        if(notify&&(before==total||after==total))notifyItemChanged(header,SELECTION);
+    }
+    private void toggleGroup(GalleryVersionGroups.Group group,int header) {
+        if(header>=rows.size()||rows.get(header).group!=group)return;
+        boolean all = groupCounts.get(header)==group.items().size();
+        boolean wasPicking=isPicking();
         for (AssetSummary asset : group.items()) {
             if (all) selected.remove(asset.assetId()); else selected.add(asset.assetId());
         }
-        notifyItemRangeChanged(0, rows.size(), SELECTION);
+        if(all)groupCounts.delete(header);else groupCounts.put(header,group.items().size());
+        if(wasPicking!=isPicking())notifyItemRangeChanged(0,rows.size(),SELECTION);
+        else notifyItemRangeChanged(header,group.items().size()+1,SELECTION);
         listener.onSelectionChanged();
     }
     public boolean isSelected(AssetSummary asset){return selected.contains(asset.assetId());}
@@ -132,20 +215,19 @@ public final class GalleryAdapter extends RecyclerView.Adapter<RecyclerView.View
         List<AssetSummary> photos=new ArrayList<>();for(Row row:rows)if(row.asset!=null)photos.add(row.asset);return photos;
     }
 
-    /**
-     * MainActivity uses this to decide whether a tap should toggle selection or open the viewer.
-     * During a multi-select long-press we intentionally report false only for the synchronous
-     * viewer dispatch, while keeping the real selected set untouched. This lets one photo open
-     * for adjustment without clearing, rebuilding, or otherwise mutating the batch selection.
-     */
+    /** A single-photo adjustment never mutates the batch. */
     public boolean hasSelection() { return !singleAdjustDispatch && !selected.isEmpty(); }
 
     public boolean toggle(AssetSummary asset) {
         boolean wasEmpty=selected.isEmpty();
-        if (!selected.add(asset.assetId())) selected.remove(asset.assetId());
-        if(wasEmpty!=selected.isEmpty())notifyItemRangeChanged(0,rows.size(),SELECTION);
-        else for(int i=0;i<rows.size();i++)if(rows.get(i).asset!=null&&rows.get(i).asset.assetId().equals(asset.assetId()))notifyItemChanged(i,SELECTION);
-        return selected.contains(asset.assetId());
+        boolean checked=selected.add(asset.assetId());
+        if(!checked)selected.remove(asset.assetId());
+        Integer position=positions.get(asset.assetId());
+        boolean modeChanged=wasEmpty!=selected.isEmpty();
+        if(position!=null)updateGroup(position,checked?1:-1,!modeChanged);
+        if(modeChanged)notifyItemRangeChanged(0,rows.size(),SELECTION);
+        else if(position!=null)notifyItemChanged(position,SELECTION);
+        return checked;
     }
 
     public List<AssetSummary> selectedItems() {
@@ -156,8 +238,9 @@ public final class GalleryAdapter extends RecyclerView.Adapter<RecyclerView.View
 
     public void clearSelection() {
         endRangeSelection();
-        if(selected.isEmpty())return;
-        selected.clear();
+        if(!isPicking())return;
+        picking=false;
+        selected.clear();groupCounts.clear();
         notifyItemRangeChanged(0,rows.size(),SELECTION);
     }
 
@@ -172,6 +255,10 @@ public final class GalleryAdapter extends RecyclerView.Adapter<RecyclerView.View
         return new PhotoHolder(new Cell(context));
     }
 
+    @Override public void onViewRecycled(@NonNull RecyclerView.ViewHolder holder){
+        if(images!=null&&holder instanceof PhotoHolder photo)images.cancelPhoto(photo.cell.image);
+        super.onViewRecycled(holder);
+    }
     @Override public void onBindViewHolder(@NonNull RecyclerView.ViewHolder holder,int position,@NonNull List<Object> payloads){
         if(!payloads.isEmpty()&&holder instanceof PhotoHolder photo){bindSelection(photo,rows.get(position).asset);return;}
         onBindViewHolder(holder,position);
@@ -179,14 +266,14 @@ public final class GalleryAdapter extends RecyclerView.Adapter<RecyclerView.View
     private void bindSelection(PhotoHolder photo,AssetSummary asset){
         boolean checked=selected.contains(asset.assetId());
         photo.cell.bind(asset,checked);
-        photo.cell.check.setVisibility(selected.isEmpty()?View.GONE:View.VISIBLE);
+        photo.cell.check.setVisibility(isPicking()?View.VISIBLE:View.GONE);
         photo.cell.check.setActivated(checked);
         photo.cell.check.setContentDescription(checked?"取消选择照片":"选择照片");
     }
     @Override public void onBindViewHolder(@NonNull RecyclerView.ViewHolder holder, int position) {
         Row row = rows.get(position);
         if (holder instanceof HeaderHolder header) {
-            header.view.bind(row.group);
+            header.view.bind(row.group,position);
             return;
         }
         PhotoHolder photo = (PhotoHolder) holder;
@@ -197,7 +284,7 @@ public final class GalleryAdapter extends RecyclerView.Adapter<RecyclerView.View
         NikkiSyncClient current = client.get();
         if (current != null && images!=null) images.load(current, asset, photo.cell.image);
         else if(offlineServer!=null&&images!=null)images.loadOffline(offlineServer,asset,photo.cell.image);
-        else photo.cell.image.setImageDrawable(null);
+        else {if(images!=null)images.cancelPhoto(photo.cell.image);photo.cell.image.setImageDrawable(null);}
         photo.cell.setOnClickListener(v -> listener.onPhotoClick(asset));
         photo.cell.setOnLongClickListener(v -> {
             GalleryInteractionPolicy.Action action = GalleryInteractionPolicy.onLongPress(!selected.isEmpty());
@@ -217,14 +304,16 @@ public final class GalleryAdapter extends RecyclerView.Adapter<RecyclerView.View
     private static final class Row {
         final GalleryVersionGroups.Group group;
         final AssetSummary asset;
+        final int header;
 
-        private Row(GalleryVersionGroups.Group group, AssetSummary asset) {
+        private Row(GalleryVersionGroups.Group group, AssetSummary asset,int header) {
             this.group = group;
             this.asset = asset;
+            this.header = header;
         }
 
-        static Row header(GalleryVersionGroups.Group group) { return new Row(group, null); }
-        static Row photo(AssetSummary asset) { return new Row(null, asset); }
+        static Row header(GalleryVersionGroups.Group group) { return new Row(group, null,-1); }
+        static Row photo(AssetSummary asset,int header) { return new Row(null, asset,header); }
     }
 
     private static final class HeaderHolder extends RecyclerView.ViewHolder {
@@ -245,8 +334,8 @@ public final class GalleryAdapter extends RecyclerView.Adapter<RecyclerView.View
         HeaderView(Context context) {
             super(context);
             setGravity(Gravity.CENTER_VERTICAL);
-            setPadding(dp(14), dp(6), dp(14), dp(4));
-            setMinimumHeight(dp(40));
+            setPadding(dp(7), dp(1), 0, dp(1));
+            setMinimumHeight(dp(50));
 
             title = label(16, true, context.getColor(R.color.text_primary));
             title.setSingleLine(true);
@@ -259,25 +348,25 @@ public final class GalleryAdapter extends RecyclerView.Adapter<RecyclerView.View
             selectAll.setAllCaps(false);
             selectAll.setTextSize(12);
             selectAll.setTextColor(context.getColor(R.color.selection_mark));
-            selectAll.setMinHeight(0);
-            selectAll.setMinimumHeight(0);
-            selectAll.setMinWidth(0);
-            selectAll.setMinimumWidth(0);
-            selectAll.setPadding(dp(10), 0, dp(10), 0);
-            selectAll.setBackground(GalleryUxStyle.glassButton(context));
-            LayoutParams selectParams = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+            selectAll.setMinHeight(dp(48));
+            selectAll.setMinimumHeight(dp(48));
+            selectAll.setMinWidth(dp(48));
+            selectAll.setMinimumWidth(dp(48));
+            selectAll.setPadding(dp(7), 0, dp(10), 0);
+            selectAll.setBackground(null);
+            LayoutParams selectParams = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
             selectParams.setMarginStart(dp(10));
             addView(selectAll, selectParams);
         }
 
-        void bind(GalleryVersionGroups.Group group) {
+        void bind(GalleryVersionGroups.Group group,int header) {
             title.setText(group.versionLabel());
             count.setText(group.items().size() + " 张" + (group.inferred() ? " · 自动推测" : ""));
-            boolean all = group.items().stream().allMatch(GalleryAdapter.this::isSelected);
+            boolean all = groupCounts.get(header)==group.items().size();
             selectAll.setVisibility(groupSelectionEnabled ? VISIBLE : GONE);
-            selectAll.setText(all ? "取消全选" : "全选");
-            selectAll.setContentDescription(group.versionLabel() + (all ? "取消全选" : "全选当前筛选下的照片"));
-            selectAll.setOnClickListener(v -> toggleGroup(group));
+            selectAll.setText(all ? "取消本组" : "全选本组");
+            selectAll.setContentDescription(group.versionLabel() + (all ? "取消本组选择" : "全选本组当前筛选下的照片"));
+            selectAll.setOnClickListener(v -> toggleGroup(group,header));
         }
 
         private TextView label(int sp, boolean bold, int color) {
@@ -327,10 +416,9 @@ public final class GalleryAdapter extends RecyclerView.Adapter<RecyclerView.View
             addView(live, lpLive);
 
             check = new View(context);
-            check.setBackgroundResource(R.drawable.photo_selection_mark);
-            FrameLayout.LayoutParams lpCheck = new FrameLayout.LayoutParams(dp(30), dp(30), Gravity.BOTTOM | Gravity.END);
-            lpCheck.setMarginEnd(dp(6));
-            lpCheck.bottomMargin = dp(6);
+            check.setBackground(new android.graphics.drawable.InsetDrawable(
+                    context.getDrawable(R.drawable.photo_selection_mark),dp(9)));
+            FrameLayout.LayoutParams lpCheck = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM | Gravity.END);
             addView(check, lpCheck);
         }
 

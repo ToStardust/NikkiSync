@@ -29,6 +29,7 @@ import type { LocalClothingIconPack, PhotoEffectKind } from '../metadata/LocalCl
 import type { RemoteBridgeService } from '../remote/RemoteBridgeService.js'
 import { RemoteRoutes } from '../remote/RemoteRoutes.js'
 import { AuthService } from './AuthService.js'
+import { SyncJson } from './SyncJson.js'
 import { MdnsAdvertiser } from './MdnsAdvertiser.js'
 import { PairingError, PairingService } from './PairingService.js'
 import { mapAssetDetail, mapAssetSummary, mapChangeRow } from './row-mappers.js'
@@ -200,6 +201,7 @@ export class LocalSyncServer {
   private readonly assets: AssetRepository
   private readonly dictionary: MetadataDictionaryRepository
   private readonly auth: AuthService
+  private readonly syncJson = new SyncJson()
   private readonly pairing: PairingService
   private readonly sockets = new WebSocketHub(() => this.updateJournalPolling())
   private readonly mdns = new MdnsAdvertiser()
@@ -331,12 +333,25 @@ export class LocalSyncServer {
         if (!this.auth.verifyRequest(req, body)) return json(res, 401, errorBody('unauthorized', 'Request signature is missing or invalid'))
         return this.updateMetadata(body, res, decodeURIComponent(metadataMatch[1]!))
       }
-      if (!this.auth.verifyRequest(req)) return json(res, 401, errorBody('unauthorized', 'Request signature is missing or invalid'))
-      if (req.method === 'GET' && url.pathname === API_ROUTES.assets) return this.listAssets(url, res)
+      const device = this.auth.verifyDevice(req)
+      if (!device) return json(res, 401, errorBody('unauthorized', 'Request signature is missing or invalid'))
+      if (req.method === 'GET' && (url.pathname === API_ROUTES.assets || url.pathname === API_ROUTES.changes)) {
+        const send = (read: () => AssetListResponse | ChangesResponse) =>
+          this.syncJson.send(req, res, read, revision => {
+            if (!device.stillPaired()) {
+              json(res, 401, errorBody('unauthorized', 'Device is no longer paired'))
+              return 'denied'
+            }
+            // Resolving source directories can itself advance the sharing revision.
+            if (this.accounts.selection() !== undefined) this.accounts.sourceGroups()
+            return revision === this.reads.currentRevision() ? 'valid' : 'refresh'
+          })
+        if (url.pathname === API_ROUTES.assets) return void await this.listAssets(url, res, send)
+        return void await this.listChanges(url, res, send)
+      }
       if (req.method === 'GET' && url.pathname === API_ROUTES.suitSearch) return this.searchSuits(url, res)
       if (req.method === 'GET' && url.pathname === API_ROUTES.clothingSearch) return this.searchClothing(url, res)
       if (req.method === 'GET' && url.pathname === API_ROUTES.profileStats) return this.profileStats(res)
-      if (req.method === 'GET' && url.pathname === API_ROUTES.changes) return this.listChanges(url, res)
       const clothingThumbnailMatch = /^\/v1\/assets\/([^/]+)\/clothing\/([^/]+)\/thumbnail$/.exec(url.pathname)
       if ((req.method === 'GET' || req.method === 'HEAD') && clothingThumbnailMatch) {
         return void await this.streamClothingThumbnail(
@@ -397,7 +412,7 @@ export class LocalSyncServer {
     }
   }
 
-  private listAssets(url: URL, res: ServerResponse): void {
+  private async listAssets(url: URL, res: ServerResponse, send: (read: () => AssetListResponse) => Promise<void>): Promise<void> {
     const rawLimit = parseInteger(url.searchParams.get('limit'), 100)
     if (rawLimit === undefined || rawLimit < 1 || rawLimit > 500) return json(res, 400, errorBody('bad_request', 'limit must be 1..500'))
     const cursorParam = url.searchParams.get('cursor')
@@ -409,26 +424,28 @@ export class LocalSyncServer {
     const afterRevision = parseInteger(afterRevisionParam)
     if (afterRevisionParam !== null && afterRevision === undefined) return json(res, 400, errorBody('bad_request', 'afterRevision is invalid'))
     const includeDeleted = url.searchParams.get('includeDeleted') === 'true'
-    const rows = this.reads.listAssets({
-      limit: rawLimit + 1,
-      ...(cursor ? { cursorTime: cursor.t, cursorAssetId: cursor.id } : {}),
-      ...(assetType ? { assetType } : {}),
-      ...(afterRevision === undefined ? {} : { afterRevision }),
-      includeDeleted
+    return send(() => {
+      const rows = this.reads.listAssets({
+        limit: rawLimit + 1,
+        ...(cursor ? { cursorTime: cursor.t, cursorAssetId: cursor.id } : {}),
+        ...(assetType ? { assetType } : {}),
+        ...(afterRevision === undefined ? {} : { afterRevision }),
+        includeDeleted
+      })
+      const hasMore = rows.length > rawLimit
+      const pageRows = rows.slice(0, rawLimit)
+      const resources = this.reads.listResourcesForAssets(pageRows.map(row => String(row.asset_id)))
+      const items = pageRows.map(row => mapAssetSummary(row, resources.get(String(row.asset_id)) ?? []))
+      const last = pageRows.at(-1)
+      const nextCursor = hasMore && last
+        ? encodeCursor({ t: String(last.captured_at ?? last.discovered_at), id: String(last.asset_id) })
+        : undefined
+      return {
+        items,
+        ...(nextCursor ? { nextCursor } : {}),
+        libraryRevision: this.reads.currentRevision()
+      }
     })
-    const hasMore = rows.length > rawLimit
-    const pageRows = rows.slice(0, rawLimit)
-    const items = pageRows.map((row) => mapAssetSummary(row, this.reads.listResources(String(row.asset_id))))
-    const last = pageRows.at(-1)
-    const nextCursor = hasMore && last
-      ? encodeCursor({ t: String(last.captured_at ?? last.discovered_at), id: String(last.asset_id) })
-      : undefined
-    const body: AssetListResponse = {
-      items,
-      ...(nextCursor ? { nextCursor } : {}),
-      libraryRevision: this.reads.currentRevision()
-    }
-    json(res, 200, body)
   }
 
   private suitSearchSource(libraryRevision: number): SuitSearchAsset[] {
@@ -539,15 +556,13 @@ export class LocalSyncServer {
     json(res, 200, { ...mapAssetDetail(row, this.reads.listResources(assetId), !!this.config.localClothingIcons), revision })
   }
 
-  private listChanges(url: URL, res: ServerResponse): void {
+  private async listChanges(url: URL, res: ServerResponse, send: (read: () => ChangesResponse) => Promise<void>): Promise<void> {
     const after = parseInteger(url.searchParams.get('after'))
     if (after === undefined) return json(res, 400, errorBody('bad_request', 'after revision is required'))
-    const current = this.reads.currentRevision()
-    const minimum = this.reads.minimumJournalRevision()
-    const fullResyncRequired = after<this.accounts.revision() || minimum !== undefined && after < minimum - 1
-    const changes = fullResyncRequired ? [] : this.reads.listChangesAfter(after).map(mapChangeRow)
-    const body: ChangesResponse = { changes, libraryRevision: current, fullResyncRequired }
-    json(res, 200, body)
+    return send(() => {
+      const {rows, current, fullResyncRequired} = this.reads.listChangesAfter(after, () => this.accounts.revision())
+      return { changes: rows.map(mapChangeRow), libraryRevision: current, fullResyncRequired }
+    })
   }
 
   private clothingThumbnailSource(assetId: string, clothingId: string): { sourceUrls: string[]; versionKey: string } | undefined {
@@ -802,17 +817,19 @@ export class LocalSyncServer {
   }
 
   private broadcastJournal(): void {
-    const changes = this.reads.listChangesAfter(this.lastBroadcastRevision)
-    for (const row of changes) {
-      const event: WsEvent = {
-        event: String(row.event_type) as 'asset.created' | 'asset.updated' | 'asset.deleted',
-        revision: Number(row.revision),
-        assetId: String(row.asset_id),
-        occurredAt: String(row.occurred_at)
+    if (this.lastBroadcastRevision === this.reads.currentRevision()) return
+    const page = this.reads.listChangesAfter(this.lastBroadcastRevision, () => this.accounts.revision(), true)
+    if (page.fullResyncRequired) {
+      // Existing v1 clients use revision to wake up and ask /changes for the decision.
+      this.sockets.broadcast({event:'library.rescan.completed',revision:page.through,
+        occurredAt:new Date().toISOString(),changedAssets:0})
+    } else {
+      for (const row of page.rows) {
+        const {type, ...change} = mapChangeRow(row)
+        this.sockets.broadcast({event:type, ...change})
       }
-      this.sockets.broadcast(event)
-      this.lastBroadcastRevision = Number(row.revision)
     }
+    this.lastBroadcastRevision = page.through
   }
 
   private updateJournalPolling(): void {
@@ -825,7 +842,10 @@ export class LocalSyncServer {
     // The new subscriber receives server.hello with the current revision.
     // Only changes after that point need broadcasting; older changes use /changes.
     this.lastBroadcastRevision = this.reads.currentRevision()
-    this.pollTimer = setInterval(() => this.broadcastJournal(), this.config.journalPollMs)
+    this.pollTimer = setInterval(() => {
+      try { this.broadcastJournal() }
+      catch { /* Keep the cursor and retry on the next tick. Never fall back to unscoped rows. */ }
+    }, this.config.journalPollMs)
     this.pollTimer.unref()
   }
 }

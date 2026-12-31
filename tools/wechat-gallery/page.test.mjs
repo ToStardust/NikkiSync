@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
+import {clientApi} from '../wechat-crypto-spike/client-api.mjs';
 test('app-style connection sheet stays inside gallery without closing transport/cache, and resets on background', async () => {
   let page, closed = 0, removed = 0;
   const root = new URL('../../apps/wechat-mini-program/miniprogram/pages/local-gallery/', import.meta.url);
@@ -128,13 +129,14 @@ test('clear filters resets the offline query and resume page, and an outdated of
 test('connection failure remains visible after page generation changes and late writes never reappear after exit', async () => {
   let page,hooks,listed,previewed,write;const removed=[];
   runInNewContext(await readFile(new URL('../../apps/wechat-mini-program/miniprogram/pages/local-gallery/index.js',import.meta.url),'utf8'), {
-    Date,Uint8Array,Page:p=>page=p,require:()=>({connectGallery:(_w,_q,h)=>{hooks=h;return {close(){},list:(_o,d)=>listed=d,preview:(_i,d)=>previewed=d};}}),
+    Date,Uint8Array,Page:p=>page=p,require:name=>name.includes('connection-guidance')?clientApi('connection-guidance'):({connectGallery:(_w,_q,h)=>{hooks=h;return {close(){},list:(_o,d)=>listed=d,preview:(_i,d)=>previewed=d};}}),
     wx:{env:{USER_DATA_PATH:'/cache'},getFileSystemManager:()=>({writeFile:o=>write=o,unlink:o=>removed.push(o.filePath)})}
   });
   page.setData=(x,done)=>{Object.assign(page.data,x);if(done)done();};page.onLoad();page.onShow();page.connect({});hooks.ready();
   listed({status:'ok',total:1,next:null,items:[{id:'a'.repeat(32),date:''}]});previewed({status:'ok',image:new Uint8Array([255,216,255,217])});
   hooks.failed('closed');assert.equal(page.data.connected,false);assert.equal(page.data.busy,false);
-  page.onUnload();write.success();assert.equal(page.data.photos.length,0);assert.equal(page.data.message,'closed');assert.deepEqual(removed,[write.filePath]);
+  const notice=page.data.message;assert.match(notice,/重新扫码/);
+  page.onUnload();write.success();assert.equal(page.data.photos.length,0);assert.equal(page.data.message,notice);assert.deepEqual(removed,[write.filePath]);
 });
 test('preview single tap toggles chrome without closing or touching connection/cache; explicit and native back close it', async () => {
   let page, closed = 0, removed = 0;

@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 // Exercise the real Windows toolchain, not a fake file containing tag strings.
-test('PC synthetic candidate preserves cover encoding and video/audio packets; metadata is a real timed track', async () => {
+test('PC synthetic candidate preserves cover encoding and video/audio packets; metadata is a real timed track', async t => {
   const { prepareFixtures, boxes } = await import('./prepare.mjs');
-  const out = await mkdtemp(join(resolve('out'), 'live-fixture-test-'));
+  const out = await mkdtemp(join(tmpdir(), 'live-fixture-test-'));
+  t.after(() => rm(out, { recursive: true, force: true, maxRetries: 3 }));
   const result = await prepareFixtures(out);
   const still = await readFile(join(out, 'paired.jpg'));
   const baseStill = await readFile(join(out, 'baseline.jpg'));

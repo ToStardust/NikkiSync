@@ -24,6 +24,7 @@ public final class ChromeNavigationHost extends FrameLayout {
     private record Entry(View layer,View moving,View effect,BackPreviewState.Kind kind,Runnable closed) {}
     private final ArrayList<Entry> stack=new ArrayList<>();
     private View root;
+    private View photoReturnTarget;
     private ValueAnimator animation;
     private boolean committing;
     private float previewBlurDp;
@@ -45,6 +46,22 @@ public final class ChromeNavigationHost extends FrameLayout {
     }
     public void setRoot(View view){if(root!=null)removeView(root);root=view;addView(view,0,new LayoutParams(-1,-1));}
     public int overlayCount(){return stack.size();}
+    /** Only the gallery's non-destructive cancel button may finish a fading photo early. */
+    public void setPhotoReturnTarget(View target){photoReturnTarget=target;}
+    @Override public boolean dispatchTouchEvent(MotionEvent event){
+        if(event.getActionMasked()==MotionEvent.ACTION_DOWN&&committing&&stack.size()==1
+                &&photoReturnTarget!=null&&top().layer() instanceof PhotoTransition photo){
+            // The viewer also has controls at this location. Wait until the gallery
+            // is clearly visible. Never forward other touches to either toolbar.
+            if(photo.getReveal()>.2f||!photoReturnTarget.isShown()||!photoReturnTarget.isEnabled())return true;
+            var hit=new android.graphics.Rect();
+            photoReturnTarget.getDrawingRect(hit);
+            offsetDescendantRectToMyCoords(photoReturnTarget,hit);
+            if(!hit.contains((int)event.getX(),(int)event.getY()))return true;
+            interrupt();
+        }
+        return super.dispatchTouchEvent(event);
+    }
     public boolean hasOverlay(){return !stack.isEmpty();}
     public void push(View page){push(page,()->{});}
     public void push(View page,Runnable closed){

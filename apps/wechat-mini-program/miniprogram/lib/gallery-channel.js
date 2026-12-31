@@ -15,10 +15,10 @@ const PHOTO_WINDOW_BYTES = 128 * 1024;
 const MAX_PHOTO_RESUMES = 16;
 const photoRead = kind => kind === 'original' || kind === 'export';
 const SOCKET_ERROR_REASONS = [
-  [/permission denied|operation not permitted|local network (?:access )?(?:denied|prohibited)|\b(?:EACCES|EPERM)\b/i, 'permission'],
-  [/no route to host|(?:network|host) (?:is )?unreachable|\b(?:ENETUNREACH|EHOSTUNREACH)\b/i, 'unreachable'],
-  [/connection refused|\bECONNREFUSED\b/i, 'refused'],
-  [/timed out|\b(?:timeout|ETIMEDOUT)\b/i, 'timeout'],
+  [/permission denied|operation not permitted|local network (?:access )?(?:denied|prohibited)|\b(?:EACCES|EPERM)\b|(?:缺少|没有|未开启)(?:本地网络|局域网)权限|(?:本地网络|局域网)权限(?:被拒绝|未开启)/i, 'permission'],
+  [/no route to host|(?:network|host) (?:is )?unreachable|\b(?:ENETUNREACH|EHOSTUNREACH)\b|(?:网络|主机)不可达/i, 'unreachable'],
+  [/connection refused|\bECONNREFUSED\b|拒绝连接|连接被拒绝/i, 'refused'],
+  [/timed out|\b(?:timeout|ETIMEDOUT)\b|连接超时/i, 'timeout'],
 ];
 function isBrowseRequest(kind,action) {
   return kind === 'list' || kind === 'browse' || kind === 'get' || kind === 'refresh' || kind==='inspiration'&&action==='galleryPreviewKeys';
@@ -126,7 +126,7 @@ function connectGallery(wxApi, config, hooks) {
   const fail = (code, message = INTERRUPTED) => { if (stopped) return;const phase=code||(stage===0?'C02':stage===1?'C03':request?.kind==='session'?'C04':'C05');stopped = true;const expired=checked&&Date.now()>=expiresAt,pending=cleanup();
     const reasons={C01:'安全接口未就绪',C02:'未连上电脑',C03:'密钥握手未完成',C04:'会话确认未完成',C05:'数据校验未通过',C06:'页面初始化失败',C07:'本次连接已达到请求上限'};
     if (hooks.failed) hooks.failed(expired?'连接已过期，请在电脑生成新浏览码。':'连接已关闭（'+phase+'：'+reasons[phase]+'）。请在电脑生成新连接码后重试。',
-      !expired && dialFailures.length ? { attempts: dialFailures.slice() } : undefined);
+      expired ? {expired:true} : {phase, attempts:dialFailures.slice()});
     notifyInterrupted(pending,expired?'连接已过期。':message,expired?'连接已过期。':INTERRUPTED); };
   const close = () => { if (!stopped) { stopped = true; cleanup(); } };
   const recoverable=()=>!stopped&&!!resumeKey&&Date.now()<expiresAt&&quota<MAX_REQUESTS;
@@ -169,7 +169,8 @@ function connectGallery(wxApi, config, hooks) {
     if (transfer) message+=' 已接收 '+Math.floor(100*transfer.received/transfer.image.length)+'%。';
     if(!recoverable()){fail(undefined,message);return;}
     if(retryPhoto(message))return;
-    suspended=true;const pending=detach();hooks.disconnected?.();notifyInterrupted(pending,message,INTERRUPTED);};
+    const diagnostic=stage===0?{phase:'C02',attempts:dialFailures.slice()}:undefined;
+    suspended=true;const pending=detach();hooks.disconnected?.(diagnostic);notifyInterrupted(pending,message,INTERRUPTED);};
   const send = value => { const packet = frame(peer.encrypt(encode(value))); socket.write(packet.buffer); };
   const complete = result => {
     const finished = request, next = waiting;

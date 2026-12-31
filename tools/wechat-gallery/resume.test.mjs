@@ -19,7 +19,7 @@ function adapter(server){
  }};
 }
 async function fixture(s=source(),options={},patch={}){const config={...qr(),...patch},service=createGalleryServer(config,s,options);await new Promise(r=>service.server.listen(0,'127.0.0.1',r));return {...service,config,wx:adapter(service.server)};}
-function connect(f,api=g){let ready,failed,disconnected;const events=[];const c=api.connectGallery(f.wx,f.config,{ready:v=>{events.push(v);ready?.(v);},failed:m=>failed?.(m),disconnected:()=>disconnected?.()});
+function connect(f,api=g){let ready,failed,disconnected;const events=[];const c=api.connectGallery(f.wx,f.config,{ready:v=>{events.push(v);ready?.(v);},failed:m=>failed?.(m),disconnected:detail=>disconnected?.(detail)});
  return {c,events,ready:()=>new Promise((r,j)=>{ready=r;failed=j;}),disconnected:()=>new Promise(r=>disconnected=r)};}
 test('the first authenticated browse includes photos indexed after QR creation',async()=>{
  const {DatabaseManager,AssetRepository}=await import('../../packages/database/dist/src/index.js');
@@ -130,6 +130,23 @@ test('same logical session reconnects with fresh Noise, stable ids and no reuse 
   conn.c.close();await new Promise(r=>setImmediate(r));
   const result=await new Promise(r=>g.connectGallery(adapter(f.server),f.config,{ready:()=>r('unsafe'),failed:()=>r('rejected')}));assert.equal(result,'rejected');
   assert.equal(conn.c.resume(),false,'explicit close revokes in-memory recovery');
+ }finally{conn?.c.close();await f.stop();}
+});
+test('failed resume reports only the current TCP category and allows the same session to reconnect',async()=>{
+ const f=await fixture();let conn;
+ try{
+  conn=connect(f);await conn.ready();
+  const disconnected=conn.disconnected();f.wx.sockets[0].destroy();await disconnected;
+  const original=f.wx.createTCPSocket;
+  for(const [raw,reason] of [['ECONNREFUSED','refused'],['permission denied','permission']]){
+   f.wx.createTCPSocket=()=>({...original(),connect(){f.wx.callbacks.at(-1).error({errMsg:raw+' 192.168.1.8 private-key'});}});
+   const lost=conn.disconnected();assert.equal(conn.c.resume(),true);
+   const detail=await lost;
+   assert.equal(detail.phase,'C02');assert.equal(detail.attempts.length,1);assert.equal(detail.attempts[0].reason,reason);
+   assert.doesNotMatch(JSON.stringify(detail),/192\.168|private-key|ECONNREFUSED|permission denied/);
+  }
+  f.wx.createTCPSocket=original;const ready=conn.ready();assert.equal(conn.c.resume(),true);await ready;
+  assert.equal((await new Promise(r=>conn.c.list(0,r))).items[0].id,id);
  }finally{conn?.c.close();await f.stop();}
 });
 test('unexpected transport loss can recover, late old socket callbacks cannot kill the new connection',async()=>{

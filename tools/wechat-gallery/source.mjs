@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { SyncReadRepository } from '../../packages/database/dist/src/sync-read-repository.js';
 import { boundedPlayerMetadata, displayedPose, playerMetadata } from './metadata.mjs';
-import { RemoteFileProvider } from '../../apps/pc-companion/dist/src/remote/RemoteFileProvider.js';
+import { selectPhotoRows } from '../../apps/pc-companion/dist/src/remote/RemoteFileProvider.js';
 import { discoverInfinityNikkiInstallation } from '../../apps/pc-companion/dist/src/game-directory-discovery.js';
 import {browseSnapshot, MAX_GALLERY_ITEMS} from './browse.mjs';
 import {exportJpeg,exportMetadata} from './photo-export.mjs';
@@ -29,7 +29,7 @@ export function resizePreview(bytes) {
     child.on('close', code => finish(code !== 0 || size < 4)); child.stdin.end(bytes);
   });
 }
-export async function createPreviewSource(resources, photoRoots, { resize = resizePreview, refreshResources, readCurrentAsset,rotatePng=defaultRotatePng,loadIcon,localClothingIcons,convertLocalWebp,exportLive=defaultExportLive, motionFfmpeg,cacheSecret } = {}) {
+export async function createPreviewSource(resources, photoRoots, { resize = resizePreview, refreshResources, readCurrentAsset,filterSnapshot,rotatePng=defaultRotatePng,loadIcon,localClothingIcons,convertLocalWebp,exportLive=defaultExportLive, motionFfmpeg,cacheSecret } = {}) {
   if (!photoRoots.length) throw new Error('Invalid photo scope');
   const roots = await Promise.all(photoRoots.map(root => realpath(root))), identityKey = randomBytes(32);
   let snapshot = [];
@@ -92,7 +92,7 @@ export async function createPreviewSource(resources, photoRoots, { resize = resi
       mime: resource.mimeType || 'image/jpeg', metadata: presentation.metadata, presentation,
       metadataRevision: resource.deletionTarget?.revision, capturedAt: resource.capturedAt });
    }
-   return next;
+   return filterSnapshot ? filterSnapshot(next) : next;
   }
   snapshot = await buildSnapshot(resources);
   async function readSource(id) {
@@ -260,7 +260,32 @@ export async function openLocalPreviewSource(databasePath, {discover=discoverInf
 export async function createIndexedPreviewSource(database, photoRoots, {
   reads = new SyncReadRepository(database), exportCopies, ...options
 } = {}) {
-    const provider = new RemoteFileProvider(database, reads);
+    // Keep each page bounded even when every file is missing or ineligible.
+    function* indexedMedia(assetType) {
+      let cursor;
+      do {
+        const page=reads.listAssets({limit:60,assetType,...cursor});
+        const ready=page.filter(asset=>asset.asset_state==='ready');
+        const grouped=reads.listResourcesForAssets(ready.map(asset=>String(asset.asset_id)));
+        for(const asset of ready)yield {asset,all:grouped.get(String(asset.asset_id))??[]};
+        const last=page.at(-1);
+        cursor=page.length===60&&last?{cursorTime:String(last.captured_at??last.discovered_at),cursorAssetId:String(last.asset_id)}:undefined;
+      }while(cursor);
+    }
+    // realpath can yield to an account switch or a scanner update. Revalidate
+    // after the final asynchronous check, before publishing the new session list.
+    function filterSnapshot(records) {
+      const visible=[];
+      for(let i=0;i<records.length;i+=500){
+        const chunk=records.slice(i,i+500);
+        const current=reads.listResourcesForAssets(chunk.map(item=>item.deletionTarget.assetId),{readyOnly:true});
+        for(const record of chunk){
+          const target=record.deletionTarget,rows=current.get(target.assetId);
+          if(rows&&target.mediaFingerprint&&mediaFingerprint(rows)===target.mediaFingerprint)visible.push(record);
+        }
+      }
+      return visible;
+    }
     function readCurrentAsset(target) {
       const asset = reads.getAsset(target.assetId);
       // Keep the selected account and this session's original media identity authoritative.
@@ -269,67 +294,55 @@ export async function createIndexedPreviewSource(database, photoRoots, {
       return asset;
     }
     async function collect() {
-    const resources = []; let cursor;
-    // Older index rows may still expose a copy that the scanner identified as an exact export.
-    const copies = exportCopies?.();
-    do {
-      const page = provider.listPhotos(cursor);
-      for (const item of page.items) {
-        const resource = provider.getPhoto(item.resourceId); if (!resource) continue;
-        if (resource.sizeBytes > MAX_SOURCE) continue;
-        if (copies?.get(resource.sourcePath) === resource.sha256) continue;
-        try { const canonical = await realpath(resource.sourcePath); if (photoRoots.some(root => contained(canonical, root))) {
-          const asset=reads.getAsset(resource.assetId);
-          const metadata=parseIndexedMetadata(asset?.metadata_json);
-          resources.push({ ...resource, capturedAt: String(asset.captured_at??''),sortAt:String(asset.captured_at??asset.discovered_at),orderKey:String(asset.asset_id), metadata,deletionTarget:{assetId:resource.assetId,revision:Number(asset.revision),mediaFingerprint:mediaFingerprint(reads.listResources(resource.assetId))} });
-        } }
-        catch { /* deleted or unavailable files are not shared */ }
-        if (resources.length >= MAX_GALLERY_ITEMS) break;
+      const resources=[];
+      // Older index rows may still expose a copy that the scanner identified as an exact export.
+      const copies=exportCopies?.();
+      const describe=row=>({sourcePath:String(row.source_path),mimeType:String(row.mime_type),sha256:String(row.sha256),sizeBytes:Number(row.size_bytes)});
+      for(const type of ['photo','motion_photo','video']){
+        const start=resources.length;
+        for(const {asset,all} of indexedMedia(type)){
+          let primary,motion;
+          if(type==='photo'){
+            const {preferred}=selectPhotoRows(all);
+            if(!preferred||Number(preferred.size_bytes)>MAX_SOURCE||copies?.get(preferred.source_path)===preferred.sha256)continue;
+            primary=preferred;
+          }else{
+            const stable=all.filter(row=>row.stable_state==='stable');
+            const video=stable.find(row=>row.role==='source_motion'&&row.mime_type==='video/mp4');
+            if(!video)continue;
+            if(type==='motion_photo'){
+              primary=stable.find(row=>row.role==='source_primary'&&row.mime_type==='image/jpeg');
+              if(!primary||Number(primary.size_bytes)>MAX_SOURCE||Number(primary.size_bytes)+Number(video.size_bytes)>MAX_MOTION-131072)continue;
+              motion=video;
+            }else{
+              if(Number(video.size_bytes)<16||Number(video.size_bytes)>MAX_MOTION)continue;
+              primary=video;
+            }
+          }
+          try{
+            for(const row of motion?[primary,motion]:[primary]){
+              const canonical=await realpath(String(row.source_path));
+              if(!photoRoots.some(root=>contained(canonical,root)))throw new Error('Out of scope');
+            }
+          }catch{continue} // Missing files and incomplete or out-of-scope pairs are not shared.
+          const assetId=String(asset.asset_id);
+          resources.push({
+            ...describe(primary),capturedAt:String(asset.captured_at??''),sortAt:String(asset.captured_at??asset.discovered_at),orderKey:assetId,
+            deletionTarget:{assetId,revision:Number(asset.revision),mediaFingerprint:mediaFingerprint(all)},
+            ...(type==='video'?{}:{metadata:parseIndexedMetadata(asset.metadata_json)}),
+            ...(motion?{motion:{...describe(motion),...(asset.motion_presentation_timestamp_us==null?{}:{presentationUs:Number(asset.motion_presentation_timestamp_us)})}}:{})
+          });
+          if(resources.length-start>=MAX_GALLERY_ITEMS)break;
+        }
       }
-      cursor = page.nextCursor;
-    } while (cursor && resources.length < MAX_GALLERY_ITEMS);
-    const photoCount=resources.length;
-    let motionCursor;
-    do{
-      const page=reads.listAssets({limit:60,assetType:'motion_photo',...(motionCursor?{cursorTime:motionCursor.t,cursorAssetId:motionCursor.id}:{})});
-      for(const asset of page){
-        if(asset.asset_state!=='ready')continue;
-        const all=reads.listResources(String(asset.asset_id)),rows=all.filter(x=>x.stable_state==='stable');
-        const still=rows.find(x=>x.role==='source_primary'&&x.mime_type==='image/jpeg'),motion=rows.find(x=>x.role==='source_motion'&&x.mime_type==='video/mp4');
-        if(!still||!motion||Number(still.size_bytes)>MAX_SOURCE||Number(still.size_bytes)+Number(motion.size_bytes)>MAX_MOTION-131072)continue;
-        try{
-          for(const row of [still,motion]){const p=await realpath(String(row.source_path));if(!photoRoots.some(root=>contained(p,root)))throw new Error('Live out of scope');}
-          const metadata=parseIndexedMetadata(asset.metadata_json);
-          const map=row=>({sourcePath:String(row.source_path),mimeType:String(row.mime_type),sha256:String(row.sha256),sizeBytes:Number(row.size_bytes)});
-          resources.push({...map(still),deletionTarget:{assetId:String(asset.asset_id),revision:Number(asset.revision),mediaFingerprint:mediaFingerprint(all)},capturedAt:String(asset.captured_at??''),sortAt:String(asset.captured_at??asset.discovered_at),orderKey:String(asset.asset_id),metadata,motion:{...map(motion),...(asset.motion_presentation_timestamp_us==null?{}:{presentationUs:Number(asset.motion_presentation_timestamp_us)})}});
-          if(resources.length-photoCount>=MAX_GALLERY_ITEMS)break;
-        }catch{/* Only complete, indexed and contained Live pairs are shared. */}
-      }
-      const last=page.at(-1);motionCursor=page.length===60&&last?{t:String(last.captured_at??last.discovered_at),id:String(last.asset_id)}:undefined;
-    }while(motionCursor&&resources.length-photoCount<MAX_GALLERY_ITEMS);
-    const stillAndMotionCount=resources.length;
-    let videoCursor;
-    do{
-      const page=reads.listAssets({limit:60,assetType:'video',...(videoCursor?{cursorTime:videoCursor.t,cursorAssetId:videoCursor.id}:{})});
-      for(const asset of page){
-        if(asset.asset_state!=='ready')continue;
-        const video=reads.listResources(String(asset.asset_id)).find(row=>row.stable_state==='stable'&&row.role==='source_motion'&&row.mime_type==='video/mp4');
-        if(!video||Number(video.size_bytes)<16||Number(video.size_bytes)>MAX_MOTION)continue;
-        try{const canonical=await realpath(String(video.source_path));if(!photoRoots.some(root=>contained(canonical,root)))continue;
-          resources.push({sourcePath:String(video.source_path),sha256:String(video.sha256),sizeBytes:Number(video.size_bytes),mimeType:'video/mp4',deletionTarget:{assetId:String(asset.asset_id),revision:Number(asset.revision),mediaFingerprint:mediaFingerprint(reads.listResources(String(asset.asset_id)))},capturedAt:String(asset.captured_at??''),sortAt:String(asset.captured_at??asset.discovered_at),orderKey:String(asset.asset_id)});
-          if(resources.length-stillAndMotionCount>=MAX_GALLERY_ITEMS)break;
-        }catch{/* Unavailable sources are not shared. */}
-      }
-      const last=page.at(-1);videoCursor=page.length===60&&last?{t:String(last.captured_at??last.discovered_at),id:String(last.asset_id)}:undefined;
-    }while(videoCursor&&resources.length-stillAndMotionCount<MAX_GALLERY_ITEMS);
-    resources.sort((a,b)=>(b.capturedAt||'').localeCompare(a.capturedAt||'')||(b.orderKey||'').localeCompare(a.orderKey||''));
-    resources.length=Math.min(resources.length,MAX_GALLERY_ITEMS);
-    return resources;
+      resources.sort((a,b)=>(b.capturedAt||'').localeCompare(a.capturedAt||'')||(b.orderKey||'').localeCompare(a.orderKey||''));
+      resources.length=Math.min(resources.length,MAX_GALLERY_ITEMS);
+      return resources;
     }
     // The scanner and metadata resolver write through this same PC database connection.
     const changes = database.connection.prepare('SELECT total_changes() AS revision');
     let snapshotRevision = changes.get().revision;
-    const source = await createPreviewSource(await collect(), photoRoots, {...options,refreshResources:collect,readCurrentAsset});
+    const source = await createPreviewSource(await collect(), photoRoots, {...options,refreshResources:collect,readCurrentAsset,filterSnapshot});
     return Object.assign(source, {
       async refreshIfIndexChanged() {
         const revision = changes.get().revision;

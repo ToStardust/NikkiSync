@@ -36,7 +36,8 @@ public final class OrganizerPage {
             public void onPhotoClick(AssetSummary asset){toggle(asset);}
             public boolean onPhotoLongClick(AssetSummary asset){toggle(asset);return true;}
         });adapter.setOfflineServer(server);layout.setSpanSizeLookup(new GridLayoutManager.SpanSizeLookup(){public int getSpanSize(int position){return adapter.isHeader(position)?3:1;}});grid.setAdapter(adapter);grid.setItemAnimator(null);body.addView(grid,new LinearLayout.LayoutParams(-1,0,1));
-        cancel.setOnClickListener(v->{List<String> ids=new ArrayList<>();for(var asset:adapter.selectedItems())for(var entry:entries)if(entry.asset().assetId().equals(asset.assetId())&&entry.pending())ids.add(entry.id());
+        cancel.setOnClickListener(v->{List<String> ids=new ArrayList<>();
+            for(var entry:entries)if(entry.pending()&&adapter.isSelected(entry.asset()))ids.add(entry.id());
             if(ids.isEmpty()){Toast.makeText(activity,"请先选择待删除照片",Toast.LENGTH_SHORT).show();return;}
             cancel.setEnabled(false);worker.execute(()->{store.cancel(scope,ids);main.post(()->{adapter.clearSelection();refresh();changed.run();});});});
         page.setContentView(body);page.addGlassControl(close);page.addGlassControl(cancel);page.show();refresh();
@@ -46,14 +47,22 @@ public final class OrganizerPage {
         else Toast.makeText(activity,entry.message(),Toast.LENGTH_LONG).show();}
     private int dp(int value){return Math.round(value*activity.getResources().getDisplayMetrics().density);}
     private Button glassButton(String title){Button button=new Button(activity,null,0);button.setText(title);button.setAllCaps(false);button.setTextSize(13);button.setGravity(Gravity.CENTER);button.setIncludeFontPadding(false);button.setPadding(dp(12),0,dp(12),0);button.setMinWidth(0);button.setMinimumWidth(0);button.setMinHeight(0);button.setMinimumHeight(0);button.setStateListAnimator(null);button.setTextColor(activity.getColor(R.color.text_primary));button.setBackground(GalleryUxStyle.glassChip(activity));return button;}
-    public void refresh(){if(closed)return;if(loading){refreshAgain=true;return;}loading=true;worker.execute(()->{var next=store.entries(scope);main.post(()->{loading=false;if(closed||activity.isFinishing())return;boolean unchanged=entries.equals(next);entries=next;
+    public void refresh(){if(closed)return;if(loading){refreshAgain=true;return;}loading=true;worker.execute(()->{var next=store.recentEntries(scope);main.post(()->{loading=false;if(closed||activity.isFinishing())return;boolean unchanged=entries.equals(next);
+        if(!unchanged&&adapter.hasSelection()){
+            Set<String> pendingIds=new HashSet<>();for(var entry:next)if(entry.pending())pendingIds.add(entry.id());
+            for(var entry:entries)if(entry.pending()&&adapter.isSelected(entry.asset())&&!pendingIds.contains(entry.id()))adapter.toggle(entry.asset());
+        }
+        entries=next;
         Map<String,AssetSummary> photos=new LinkedHashMap<>();for(var entry:next)if(!entry.state().equals("cancelled")&&!entry.state().equals("rejected"))photos.putIfAbsent(entry.asset().assetId(),entry.asset());
         adapter.setItems(new ArrayList<>(photos.values()));long pending=next.stream().filter(OrganizerStore.Entry::pending).count();
         cancel.setEnabled(adapter.selectedCount()>0);
         long processing=next.stream().filter(entry->Set.of("preparing","queued","checking","executing").contains(entry.state())).count();
         boolean verified=processing>0&&next.stream().filter(entry->Set.of("preparing","queued","checking","executing").contains(entry.state())).allMatch(OrganizerStore.Entry::batchVerified);
         if(syncStatusChanged||!unchanged||!adapter.hasSelection()){
-            note.setText(syncFailure!=null?syncFailure+"\n记录仍保留；恢复连接后核对处理结果。":processing>0?"正在核对或移入回收站 "+processing+" 张 · 结果自动更新\n"+(verified?"本批已核对，可关闭 App；完成后可从电脑回收站恢复。":"请保持 App 打开，尚未开始的照片仍可取消。 "):"待处理 "+pending+" 张 · 点选照片可取消待删除\n电脑确认后移入回收站，可从回收站恢复。");
+            long failed=next.stream().filter(entry->entry.state().equals("failed")||entry.state().equals("changed")).count();
+            long recycled=next.stream().filter(entry->entry.state().equals("recycled")).count();
+            String totals="待处理 "+pending+" 张 · 已回收 "+recycled+" 张 · 未完成 "+failed+" 张";
+            note.setText(syncFailure!=null?syncFailure+"\n记录仍保留；恢复连接后核对处理结果。":processing>0?"正在核对或移入回收站 "+processing+" 张 · 结果自动更新\n"+(verified?"本批已核对，可关闭 App；完成后可从电脑回收站恢复。":"请保持 App 打开，尚未开始的照片仍可取消。 "):totals+"\n点选待处理照片可取消，点已处理照片查看结果。");
             syncStatusChanged=false;
         }
         if(refreshAgain){refreshAgain=false;refresh();}

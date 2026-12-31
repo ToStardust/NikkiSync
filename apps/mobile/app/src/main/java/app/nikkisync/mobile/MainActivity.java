@@ -52,6 +52,8 @@ import app.nikkisync.mobile.model.Models.ProfileClothingStat;
 import app.nikkisync.mobile.model.Models.ProfileStatsResponse;
 import app.nikkisync.mobile.model.Models.ProfileSuitStat;
 import app.nikkisync.mobile.net.NikkiSyncClient;
+import app.nikkisync.mobile.net.LibraryRefresh;
+import app.nikkisync.mobile.net.LibraryPager;
 import app.nikkisync.mobile.net.ConnectionState;
 import app.nikkisync.mobile.support.SupportDiagnostics;
 import app.nikkisync.mobile.support.SupportPanel;
@@ -83,6 +85,8 @@ import app.nikkisync.mobile.media.live.LivePhotoRotation;
 import app.nikkisync.mobile.inspiration.InspirationPage;
 import app.nikkisync.mobile.ui.ClothingSearchGrid;
 import app.nikkisync.mobile.ui.GalleryAdapter;
+import app.nikkisync.mobile.ui.GalleryProjection;
+import app.nikkisync.mobile.storage.OrganizerStore.Visibility;
 import app.nikkisync.mobile.ui.SavedPhotoAdapter;
 import app.nikkisync.mobile.ui.SavedFilterSheet;
 import app.nikkisync.mobile.ui.SavedMetadataText;
@@ -101,13 +105,14 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 @androidx.annotation.OptIn(markerClass=androidx.media3.common.util.UnstableApi.class)
 public final class MainActivity extends ComponentActivity implements NsdDiscovery.Listener, ChromePage.Owner {
     private ChromeNavigationHost navigation;
     @Override public ChromeNavigationHost navigationHost(){return navigation;}
     @Override protected void onStop(){
+        dismissConnectionAdvice();
+        main.removeCallbacks(reportGalleryViewport);
         if(galleryDragSelection!=null)galleryDragSelection.finish();
         if(imageLoader!=null)imageLoader.pauseOfflineCaching();
         cacheWakeRequested=false;getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -124,6 +129,7 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
             connectionState.beginSession();realtimeStop();if(discovery!=null)discovery.stop();finish();return;
         }
         if(activeTab==TAB_SAVED)refreshSavedPhotos(true);
+        scheduleGalleryViewport();
         resumeConnection();
     }
     private static final int NEARBY_PERMISSION = 401;
@@ -160,7 +166,9 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
     private final ExecutorService shareWorker = new java.util.concurrent.ThreadPoolExecutor(0,1,15,
             java.util.concurrent.TimeUnit.SECONDS,new java.util.concurrent.LinkedBlockingQueue<>());
     private app.nikkisync.mobile.ui.OperationProgressDialog shareProgress,photoSaveProgress;
-    private final AtomicBoolean syncing = new AtomicBoolean(false);
+    private LibraryRefresh libraryRefresh = new LibraryRefresh();
+    // Immutable complete server order, independent of the offline/filtered UI list.
+    private LibraryPager.Snapshot sessionSnapshot;
     private ImageLoader imageLoader;
     private ShareCardExportCoordinator shareCardExportCoordinator;
     private ShareCardPreviewDialog shareCardPreview;
@@ -202,7 +210,9 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
     private boolean libraryLoading;
     private boolean cacheWakeRequested;
     private app.nikkisync.mobile.net.ConnectionFailure connectionFailure;
-    private long connectionAdviceShownForSession = -1;
+    private android.app.Dialog connectionAdvice;
+    private String adviceScope="";
+    private boolean offlineAdviceShown,pairingAdviceShown;
     private final Runnable connectionRecovery=new Runnable(){
         @Override public void run(){
             if(!connectionForeground||isFinishing()||isDestroyed()||identity==null
@@ -264,7 +274,15 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
     private GalleryAdapter adapter;
     private SavedPhotoAdapter savedAdapter;
     private LinearLayout galleryMeta;
-    private LinearLayout gallerySearchActions;
+    private LinearLayout gallerySearchActions, selectionActions;
+    private long lastToolbarCancel=-1;
+    private Button selectModeButton, deleteSelected, clearPicks;
+    private TextView selectionScope;
+    private String connectionCaption="准备中…", cacheCaption="";
+    private final androidx.activity.OnBackPressedCallback leaveSelection =
+            new androidx.activity.OnBackPressedCallback(false) {
+                @Override public void handleOnBackPressed(){exitPicking();}
+            };
     private LinearLayout savedControls;
     private LinearLayout selectionBar;
     private RecyclerView galleryList;
@@ -275,7 +293,10 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
     private app.nikkisync.mobile.ui.chrome.HomeTabPager homeTabs;
     private int savedFilter = SavedViewState.FILTER_ALL;
     private int savedSort = SavedViewState.SORT_SAVED;
-    private final List<AssetSummary> assets = new ArrayList<>();
+    private List<AssetSummary> assets = new ArrayList<>();
+    private GalleryProjection projection;
+    private Visibility galleryVisibility;
+    private ImageLoader.ThumbnailPlan thumbnailPlan;
     private final Map<String, SavedPhotoHealthStore.Entry> savedHealth = new LinkedHashMap<>();
     private final Map<PhotoViewerPage,Runnable> viewerConnections = new LinkedHashMap<>();
 
@@ -337,6 +358,7 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
     }
 
     @Override protected void onDestroy() {
+        dismissConnectionAdvice();
         if (shareCardExportCoordinator != null) shareCardExportCoordinator.cancel();
         if (shareCardPreview != null) shareCardPreview.dismiss();
         connectionState.beginSession();
@@ -365,30 +387,55 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
     private void buildUi() {
         app.nikkisync.mobile.ui.chrome.ChromeHost chrome = new app.nikkisync.mobile.ui.chrome.ChromeHost(this);
         chrome.contentLayer().setBackgroundResource(R.drawable.bg_gallery_ambient);
+        chrome.limitTopBlurToHeader();
         getWindow().setDecorFitsSystemWindows(false);
         getWindow().setStatusBarColor(Color.TRANSPARENT);
         getWindow().setNavigationBarColor(Color.TRANSPARENT);
         getWindow().setNavigationBarContrastEnforced(false);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(0, dp(8), 0, 0);
+        root.setPadding(0, dp(4), 0, 0);
 
         LinearLayout header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(14), dp(12), dp(10), dp(12));
+        header.setPadding(0, dp(4), 0, dp(6));
         header.setBackgroundColor(Color.TRANSPARENT);
 
         LinearLayout titleBox = new LinearLayout(this);
         titleBox.setOrientation(LinearLayout.VERTICAL);
         titleLabel = text("暖暖相册", 25, true, getColor(R.color.text_primary));
-        status = text("准备中…", 12, false, getColor(R.color.text_secondary));
+        titleLabel.setCompoundDrawablePadding(dp(6));
+        titleLabel.setOnClickListener(v->{
+            if(activeTab==TAB_GALLERY)galleryList.scrollToPosition(0);
+        });
+        status = text("准备中…", 12, false, getColor(R.color.primary_foreground));
+        status.setMaxLines(2);
+        selectionLabel = text("点角标或横滑选择 · 点图预览",12,false,getColor(R.color.primary_foreground));
+        selectionLabel.setVisibility(View.GONE);
         titleBox.addView(titleLabel);
         titleBox.addView(status);
+        titleBox.addView(selectionLabel);
         header.addView(titleBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
-        pairButton = button("配对");
-        pairButton.setOnClickListener(v -> startPairScanner());
+        pairButton = galleryAction("配对",R.drawable.gallery_computer);
+        pairButton.setBackground(roundRect(0xCEFFFCFA,18));
+        pairButton.setOnClickListener(v -> {
+            if(pairedServer==null)startPairScanner();else showComputerActions();
+        });
         header.addView(pairButton);
+        selectModeButton=galleryAction("选择",0);
+        selectModeButton.setPadding(dp(8),0,0,0);
+        // The same target changes from Cancel to Select. Consume the whole second
+        // touch of a double tap, without delaying cancel, keyboard or accessibility.
+        selectModeButton.setOnTouchListener((v,event)->!adapter.isPicking()&&lastToolbarCancel>=0
+            &&event.getDownTime()-lastToolbarCancel<android.view.ViewConfiguration.getDoubleTapTimeout());
+        selectModeButton.setOnClickListener(v->{
+            if(adapter.isPicking()){
+                lastToolbarCancel=android.os.SystemClock.uptimeMillis();
+                exitPicking();
+            }else adapter.beginPicking();
+        });
+        header.addView(selectModeButton);
         settingsButton = button("设置");
         settingsButton.setContentDescription("设置");
         settingsButton.setVisibility(View.GONE);
@@ -396,12 +443,11 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         header.addView(settingsButton);
         root.addView(header);
 
-        searchButton = button("搜索套装或散件");
+        searchButton = galleryAction("搜索套装或散件",R.drawable.gallery_search);
         searchButton.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        searchButton.setTextColor(getColor(R.color.text_secondary));
-        searchButton.setBackgroundResource(R.drawable.bg_glass_card);
-        searchButton.setMinHeight(dp(48));
-        searchButton.setMinimumHeight(dp(48));
+        searchButton.setTextColor(getColor(R.color.primary_foreground));
+        searchButton.setSingleLine();
+        searchButton.setEllipsize(android.text.TextUtils.TruncateAt.END);
         searchButton.setOnClickListener(v -> {
             NikkiSyncClient current = client;
             if (current == null) {
@@ -410,22 +456,28 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
             }
             SuitSearchDialog.showWithContext(this, current, imageLoader, io, main, this::showViewer);
         });
-        gallerySearchActions=new LinearLayout(this);gallerySearchActions.setGravity(Gravity.CENTER_VERTICAL);
+        gallerySearchActions=new LinearLayout(this);
+        gallerySearchActions.setGravity(Gravity.CENTER_VERTICAL);
+        gallerySearchActions.setBackground(roundRect(0xDFFFFFFF,19));
         gallerySearchActions.addView(searchButton,new LinearLayout.LayoutParams(0,dp(48),1));
-        galleryFilterButton=button("筛选");galleryFilterButton.setBackgroundResource(R.drawable.bg_glass_card);
+        View rule=new View(this);rule.setBackgroundColor(getColor(R.color.ui_border));
+        gallerySearchActions.addView(rule,new LinearLayout.LayoutParams(dp(1),dp(20)));
+        galleryFilterButton=galleryAction("筛选",R.drawable.gallery_filter);
         galleryFilterButton.setOnClickListener(v->showGalleryFilterSheet());
-        LinearLayout.LayoutParams filterLp=new LinearLayout.LayoutParams(dp(76),dp(48));filterLp.leftMargin=dp(8);gallerySearchActions.addView(galleryFilterButton,filterLp);
-        LinearLayout.LayoutParams searchLp=new LinearLayout.LayoutParams(-1,-2);searchLp.topMargin=dp(10);root.addView(gallerySearchActions,searchLp);
+        gallerySearchActions.addView(galleryFilterButton,new LinearLayout.LayoutParams(-2,dp(48)));
+        selectionActions=new LinearLayout(this);
+        selectionActions.setGravity(Gravity.CENTER_VERTICAL);
+        selectionScope=text("",13,false,getColor(R.color.primary_foreground));
+        selectionActions.addView(selectionScope,new LinearLayout.LayoutParams(0,-2,1));
+        clearPicks=galleryAction("清空选择",0);
+        clearPicks.setOnClickListener(v->{galleryDragSelection.finish();adapter.resetPicks();});
+        selectionActions.addView(clearPicks);
 
         galleryMeta = new LinearLayout(this);
-        galleryMeta.setGravity(Gravity.CENTER_VERTICAL);
+        galleryMeta.setOrientation(LinearLayout.VERTICAL);
         galleryMeta.setPadding(dp(4), dp(10), dp(4), dp(8));
-        countLabel = text("已同步 0 张 · 已缓存 0 张", 12, true, getColor(R.color.text_primary));
-        galleryMeta.addView(countLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        Button refresh = button("刷新");
-        refresh.setOnClickListener(v -> loadLibrary("正在刷新图库…",true));
-        galleryMeta.addView(refresh);
-        root.addView(galleryMeta);
+        countLabel = text("尚未同步", 13, true, getColor(R.color.text_primary));
+        galleryMeta.addView(countLabel,new LinearLayout.LayoutParams(-1,-2));
 
         savedControls = new LinearLayout(this);
         savedControls.setGravity(Gravity.CENTER_VERTICAL);
@@ -471,6 +523,7 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         galleryDragSelection = new app.nikkisync.mobile.ui.GalleryDragSelection(galleryList, adapter);
         galleryList.addOnItemTouchListener(galleryDragSelection);
         galleryPage.addView(galleryList, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        galleryPage.addView(new app.nikkisync.mobile.ui.GalleryActionRow(galleryList,gallerySearchActions,selectionActions));
 
         savedList = new RecyclerView(this);
         savedList.setVerticalScrollBarEnabled(false);
@@ -521,7 +574,7 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         ));
 
         galleryEmpty = text("", 14, false, getColor(R.color.text_secondary));
-        galleryEmpty.setGravity(Gravity.CENTER); galleryEmpty.setPadding(dp(28), dp(28), dp(28), dp(28)); galleryEmpty.setVisibility(View.GONE);
+        galleryEmpty.setGravity(Gravity.CENTER); galleryEmpty.setPadding(dp(28), dp(74), dp(28), dp(28)); galleryEmpty.setVisibility(View.GONE);
         galleryPage.addView(galleryEmpty, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         savedEmpty = text("还没有保存记录。\n从图库选择照片并保存原图后，会出现在这里。", 14, false, getColor(R.color.text_secondary));
@@ -540,14 +593,19 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         LinearLayout bottomChrome = new LinearLayout(this);
         bottomChrome.setOrientation(LinearLayout.VERTICAL);
 
-        selectionBar = new LinearLayout(this); selectionBar.setGravity(Gravity.CENTER_VERTICAL); selectionBar.setPadding(dp(12), dp(8), dp(8), dp(8));
-        selectionBar.setBackgroundResource(R.drawable.bg_glass_card);
-        selectionLabel = text("", 13, true, getColor(R.color.text_primary));
-        selectionBar.addView(selectionLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        saveButton = button("保存原图"); saveButton.setOnClickListener(v -> saveSelected()); selectionBar.addView(saveButton);
-        Button deleteSelected=button("待删除");deleteSelected.setOnClickListener(v->queueDeletion(adapter.selectedItems()));selectionBar.addView(deleteSelected);
-        selectionBar.setTag("selectionBar"); selectionBar.setVisibility(View.GONE);
-        bottomChrome.addView(selectionBar);
+        selectionBar = new LinearLayout(this);
+        selectionBar.setGravity(Gravity.CENTER_VERTICAL);
+        selectionBar.setBackground(roundRect(0xD9FFFCFA,34));
+        selectionBar.setPadding(dp(7),dp(7),dp(7),dp(7));
+        deleteSelected=galleryAction("待删除",R.drawable.gallery_remove);
+        deleteSelected.setOnClickListener(v->queueDeletion(adapter.selectedItems()));
+        selectionBar.addView(deleteSelected,new LinearLayout.LayoutParams(0,-1,1));
+        saveButton = galleryAction("保存原图",R.drawable.gallery_download);
+        saveButton.setBackground(roundRect(getColor(R.color.primary_action),28));
+        saveButton.setOnClickListener(v -> saveSelected());
+        selectionBar.addView(saveButton,new LinearLayout.LayoutParams(0,-1,1.16f));
+        selectionBar.setTag("selectionBar");selectionBar.setVisibility(View.GONE);
+        bottomChrome.addView(selectionBar,new LinearLayout.LayoutParams(-1,dp(68)));
 
         navigationDock = new app.nikkisync.mobile.ui.chrome.PhotoLayoutDock(this,this::switchTab);
         View bottomNav = navigationDock;
@@ -560,14 +618,20 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
 
         myScroll.setClipToPadding(false);
         chrome.installChrome(root, bottomChrome, galleryList, savedList, myScroll);
-        chrome.addDockEffect(bottomNav);
+        chrome.addDockEffect(bottomChrome);
         RecyclerView.OnScrollListener chromeScroll = new RecyclerView.OnScrollListener() {
             @Override public void onScrollStateChanged(RecyclerView view, int state) {
                 chrome.setScrolling(state != RecyclerView.SCROLL_STATE_IDLE);
             }
         };
         galleryList.addOnScrollListener(chromeScroll);
+        galleryList.addOnScrollListener(new RecyclerView.OnScrollListener(){
+            @Override public void onScrollStateChanged(RecyclerView grid,int state){scheduleGalleryViewport();}
+            @Override public void onScrolled(RecyclerView grid,int dx,int dy){scheduleGalleryViewport();}
+        });
         savedList.addOnScrollListener(chromeScroll);
+        // Bind before the overlay host so Back dismisses a sheet or photo before the batch.
+        getOnBackPressedDispatcher().addCallback(this,leaveSelection);
         navigation=new ChromeNavigationHost(this);
         navigation.setRoot(chrome);navigation.bind(this);
         setContentView(navigation);
@@ -577,15 +641,15 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
     private void switchTab(int tab) {
         if(tab<TAB_GALLERY||tab>TAB_MY)return;
         activeTab = tab;
+        scheduleGalleryViewport();
         boolean gallery = tab == TAB_GALLERY;
         boolean saved = tab == TAB_SAVED;
         boolean my = tab == TAB_MY;
 
-        galleryMeta.setVisibility(gallery ? View.VISIBLE : View.GONE);
+        titleLabel.setClickable(gallery);
+        titleLabel.setFocusable(gallery);
         updateSavedControlsVisibility(saved);
-        gallerySearchActions.setVisibility(gallery ? View.VISIBLE : View.GONE);
         tabPlaceholder.setVisibility(View.GONE);
-        pairButton.setVisibility(gallery ? View.VISIBLE : View.GONE);
         settingsButton.setVisibility(my ? View.VISIBLE : View.GONE);
 
         if (gallery) {
@@ -652,19 +716,33 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
             public void onCancel(){panel.dismiss();}public void onRecoverHistoricalSavedPhotos(){}
         });panel.show(this);
     }
-    private List<AssetSummary> filteredGallery(){
-        List<AssetSummary> out=new ArrayList<>();
-        for(AssetSummary asset:assets)if(app.nikkisync.mobile.ui.PhotoScopeFilter.matches(asset,galleryType,galleryUid,galleryFolder)
-                &&(galleryVersion==null||galleryVersion.equals(app.nikkisync.mobile.ui.GalleryVersionGroups.filterKey(asset.gameVersion()))))out.add(asset);
-        out.sort(java.util.Comparator.comparing((AssetSummary a)->a.capturedAt()==null?"":a.capturedAt()).thenComparing(AssetSummary::assetId));
-        if(gallerySort==0)java.util.Collections.reverse(out);return out;
+    private GalleryProjection.Filter galleryFilter(){
+        return new GalleryProjection.Filter(galleryType,gallerySort,galleryUid,galleryFolder,galleryVersion);
     }
-    private void renderGallery(){if(adapter!=null)adapter.setItems(filteredGallery(),recentPhotoIds);if(galleryFilterButton!=null){boolean active=galleryType!=0||gallerySort!=0||galleryUid!=null||galleryFolder!=null||galleryVersion!=null;galleryFilterButton.setText(active?"筛选 •":"筛选");galleryFilterButton.setContentDescription(active?"筛选，已启用筛选或排序":"筛选照片");}if(organizer!=null&&pairedServer!=null)refreshOrganizer();updateGalleryEmptyState();}
+    private List<AssetSummary> filteredGallery(){
+        projection=GalleryProjection.build(assets,galleryFilter());
+        return projection.sorted();
+    }
+    private void renderGallery(){
+        var filtered=filteredGallery();
+        if(adapter!=null)adapter.setItems(galleryVisibility==null?filtered:projection.visible(galleryVisibility),recentPhotoIds);
+        scheduleGalleryViewport();
+        updateSelection();
+        if(galleryFilterButton!=null){
+            boolean active=galleryFilterActive();
+            galleryFilterButton.setText(active?"筛选 •":"筛选");
+            galleryFilterButton.setContentDescription(active?"筛选，已启用筛选或排序":"筛选照片");
+        }
+        if(organizer!=null&&pairedServer!=null)refreshOrganizer();
+        updateGalleryEmptyState();
+    }
     private void updateGalleryCacheCount(){
         if(countLabel==null)return;var progress=imageLoader==null?null:imageLoader.offlineProgress();
-        int photos=(int)assets.stream().filter(asset->!asset.isVideo()).count();
+        int photos=thumbnailPlan==null?(int)assets.stream().filter(asset->!asset.isVideo()).count():thumbnailPlan.size();
         int count=progress!=null&&progress.total()==photos?Math.min(progress.cached(),photos):0;
-        countLabel.setText(photos==assets.size()?"已同步 "+photos+" 张 · 已缓存 "+count+" 张":"已同步 "+assets.size()+" 项 · 已缓存 "+count+" 张照片");
+        countLabel.setText(photos==assets.size()?"已同步 "+photos+" 张 · 已缓存 "+count+" 张缩略图":"已同步 "+assets.size()+" 项 · 已缓存 "+count+" 张照片缩略图");
+        cacheCaption=count==photos?count+" 张缩略图已缓存":"缩略图 "+count+"/"+photos;
+        updateGalleryCaption();
     }
 
     private void refreshMyPage() {
@@ -908,7 +986,7 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         var choices=new app.nikkisync.mobile.media.PhotoCachePreferences(this);
         offlineCacheStatus=text(imageLoader==null?"连接电脑后可缓存离线缩略图":imageLoader.offlineProgress().description(),14,true,getColor(R.color.text_primary));
         offlineCacheStatus.setPadding(dp(14),dp(8),dp(14),dp(16));cacheSettingsContent.addView(offlineCacheStatus);
-        addMyActionCard(cacheSettingsContent,"离线缩略图","在线且 App 在前台时，按顺序补齐整库的小缩略图。离线可浏览、旋转和标记待删除；下载原图和未缓存的 LIVE 仍需电脑在线。空间不足会停止并提示，不会反复挤掉整库。",choices.automaticOffline()?"自动缓存已开启 · 点击暂停":"自动缓存已暂停 · 点击开启",()->{
+        addMyActionCard(cacheSettingsContent,"离线缩略图","在线且 App 在前台时，优先缓存当前可见和最近浏览的照片，再逐步补齐全相册。离线可浏览、旋转和标记待删除。下载原图和未缓存的 LIVE 仍需电脑在线。空间不足会停止并提示。",choices.automaticOffline()?"自动缓存已开启 · 点击暂停":"自动缓存已暂停 · 点击开启",()->{
             choices.setAutomaticOffline(!choices.automaticOffline());if(imageLoader!=null)imageLoader.pauseOfflineCaching();refreshCacheSettings();maybeWarmOfflineCache();
         });
         addMyActionCard(cacheSettingsContent,"缩略图容量上限","512 像素小图单独保存，供相册网格及离线整理使用。照片很多时可提高上限；调低会清理较早使用的小图，待删除记录与其预览保留。",choices.thumbnailMiB()+" MiB · 更改",()->chooseCacheLimit("缩略图容量上限",app.nikkisync.mobile.media.PhotoCachePreferences.THUMBNAIL_MIB,choices.thumbnailMiB(),choices::setThumbnailMiB));
@@ -933,10 +1011,23 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         });}
         cancel.setOnClickListener(v->navigation.dismiss(sheet));navigation.showSheet(sheet);
     }
+    // Do not turn RecyclerView prefetch or each frame of a fling into browsing history.
+    private final Runnable reportGalleryViewport=()->{
+        if(!connectionForeground||imageLoader==null||pairedServer==null||galleryList==null||adapter==null)return;
+        if(activeTab!=TAB_GALLERY){imageLoader.visiblePhotos(pairedServer,List.of());return;}
+        if(galleryList.getScrollState()!=RecyclerView.SCROLL_STATE_IDLE||galleryList.hasPendingAdapterUpdates())return;
+        imageLoader.visiblePhotos(pairedServer,adapter.onScreen(galleryList));
+    };
+    private void scheduleGalleryViewport(){
+        main.removeCallbacks(reportGalleryViewport);
+        if(connectionForeground&&galleryList!=null&&galleryList.getScrollState()==RecyclerView.SCROLL_STATE_IDLE)
+            main.postDelayed(reportGalleryViewport,120);
+    }
     private void maybeWarmOfflineCache(){
         if(imageLoader==null||client==null||!connectionForeground||!connectionState.isReachable()||assets.isEmpty())return;
         String owner=app.nikkisync.mobile.storage.OrganizerStore.scope(client.server());
-        imageLoader.warmThumbnails(client,assets.stream().filter(asset->!asset.isVideo()).toList(),progress->{if(owner.equals(app.nikkisync.mobile.storage.OrganizerStore.scope(pairedServer))){if(!progress.running())cacheWakeRequested=false;updateCacheWakeLock();updateGalleryCacheCount();if(offlineCacheStatus!=null)offlineCacheStatus.setText(progress.description());}});
+        if(thumbnailPlan==null)thumbnailPlan=new ImageLoader.ThumbnailPlan(assets);
+        imageLoader.warmAlbum(client,thumbnailPlan,progress->{if(owner.equals(app.nikkisync.mobile.storage.OrganizerStore.scope(pairedServer))){if(!progress.running())cacheWakeRequested=false;updateCacheWakeLock();updateGalleryCacheCount();if(offlineCacheStatus!=null)offlineCacheStatus.setText(progress.description());}});
     }
     private void updateCacheWakeLock(){
         boolean keep=cacheWakeRequested&&connectionForeground&&connectionState.isReachable()&&imageLoader!=null&&imageLoader.offlineProgress().running();
@@ -979,7 +1070,7 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         addMyActionCard(aboutContent,"开源项目",PROJECT_URL,"GitHub 项目",()->openProjectLink(PROJECT_URL));
         addMyActionCard(aboutContent,"NikkiGallery · 暖暖照相馆",NIKKI_GALLERY_URL,"NikkiGallery 仓库",()->openProjectLink(NIKKI_GALLERY_URL));
         addMyActionCard(aboutContent,"RanAxro · Nikki Albums","本地参数解码组件 nuan5_decryption 的作者与项目 · "+NIKKI_ALBUMS_URL,"查看项目",()->openProjectLink(NIKKI_ALBUMS_URL));
-        addMyActionCard(aboutContent,"喵星图 · MeowStarMap","本地解码组件的最初取得途径 · "+MEOW_STAR_MAP_URL,"查看喵星图",()->openProjectLink(MEOW_STAR_MAP_URL));
+        addMyActionCard(aboutContent,"喵星图 · MeowStarMap","可联动互传的图片整理软件 · "+MEOW_STAR_MAP_URL,"查看喵星图",()->openProjectLink(MEOW_STAR_MAP_URL));
         addMyActionCard(aboutContent,"NUAN5.PRO","用户开启后提供第三方在线参数解析候补 · "+NUAN5_URL,"查看服务",()->openProjectLink(NUAN5_URL));
         addMyActionCard(aboutContent,"暖暖共鸣录","历史在线部件图标与素材整理来源 · "+GONGEO_URL,"查看项目",()->openProjectLink(GONGEO_URL));
         var page=aboutPage;
@@ -1251,7 +1342,7 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
 
     private void updateGalleryEmptyState() {
         if (galleryEmpty == null) return;
-        boolean show = adapter==null?assets.isEmpty():adapter.visiblePhotos().isEmpty();
+        boolean show = adapter==null?assets.isEmpty():adapter.getItemCount()==0;
         galleryEmpty.setVisibility(show ? View.VISIBLE : View.GONE);
         if (show) galleryEmpty.setText(!assets.isEmpty()?"当前筛选下没有照片。":pairedServer == null ? "配对电脑后，这里会显示暖暖照片。" : "当前还没有同步到照片。");
     }
@@ -2079,25 +2170,72 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         });
     }
 
+    private record GalleryFrame(List<AssetSummary> items,GalleryProjection model,Visibility visibility,
+                                GalleryAdapter.Prepared rows,ImageLoader.ThumbnailPlan thumbnails){}
+    private static GalleryFrame prepareGallery(List<AssetSummary> items,GalleryProjection.Filter filter,
+            GalleryProjection previous,app.nikkisync.mobile.net.LibraryDelta.Patch patch,Visibility visibility,Set<String> recent){
+        var model=patch!=null&&previous!=null&&previous.filter().equals(filter)
+                ?previous.apply(patch):GalleryProjection.build(items,filter);
+        return new GalleryFrame(items,model,visibility,GalleryAdapter.prepare(model.visible(visibility),recent),
+                new ImageLoader.ThumbnailPlan(items));
+    }
+    private void showGallery(GalleryFrame frame,Visibility atStart){
+        assets=frame.items();thumbnailPlan=frame.thumbnails();
+        // A filter or organizer operation may have finished while the worker prepared rows.
+        if(galleryVisibility==atStart)galleryVisibility=frame.visibility();
+        if(!galleryFilter().equals(frame.model().filter())){renderGallery();return;}
+        projection=frame.model();
+        adapter.show(java.util.Objects.equals(galleryVisibility,frame.visibility())?frame.rows()
+                :GalleryAdapter.prepare(projection.visible(galleryVisibility),recentPhotoIds),galleryList);
+        scheduleGalleryViewport();
+        refreshOrganizer();
+    }
     private void loadOfflineLibrary(PairedServer server,long session){
         if(organizer==null)return;
-        organizerIo.execute(()->{List<AssetSummary> snapshot=organizer.library(app.nikkisync.mobile.storage.OrganizerStore.scope(server));List<AssetSummary> cached=imageLoader.cachedAssets(server,snapshot);
-            main.post(()->{if(!connectionState.isCurrent(session)||libraryLoadedForSession&&connectionState.isReachable())return;imageLoader.offlineSnapshot(cached.size(),(int)snapshot.stream().filter(asset->!asset.isVideo()).count());assets.clear();assets.addAll(cached);renderGallery();countLabel.setText("离线 · 已缓存 "+cached.size()+" 张");refreshOrganizer();updateGalleryEmptyState();});});
+        var filter=galleryFilter();var atStart=galleryVisibility;var recent=recentPhotoIds;
+        organizerIo.execute(()->{
+            String scope=app.nikkisync.mobile.storage.OrganizerStore.scope(server);
+            var snapshot=organizer.library(scope);
+            var cached=imageLoader.cachedAssets(server,snapshot);
+            int count=(int)snapshot.stream().filter(asset->!asset.isVideo()).count();
+            var frame=prepareGallery(cached,filter,null,null,organizer.visibility(scope),recent);
+            main.post(()->{
+                if(!connectionState.isCurrent(session)||libraryLoadedForSession&&connectionState.isReachable())return;
+                imageLoader.offlineSnapshot(cached.size(),count);
+                showGallery(frame,atStart);
+                countLabel.setText("离线 · 可浏览 "+cached.size()+" 张缓存照片");
+                cacheCaption="可浏览 "+cached.size()+" 张";
+                updateGalleryCaption();
+                updateSelection();updateGalleryEmptyState();
+            });
+        });
     }
+    private long organizerRefresh;
     private void refreshOrganizer(){
         if(organizer==null||pairedServer==null)return;String scope=app.nikkisync.mobile.storage.OrganizerStore.scope(pairedServer);
-        organizerIo.execute(()->{var entries=organizer.entries(scope);main.post(()->{if(!scope.equals(app.nikkisync.mobile.storage.OrganizerStore.scope(pairedServer)))return;
-            organizerWorkPending=entries.stream().anyMatch(entry->entry.pending()||entry.state().equals("executing")||entry.state().equals("cancel_requested"));
-            if(recentDeletedButton!=null){recentDeletedButton.setEnabled(!entries.isEmpty());recentDeletedButton.setText("最近删除");}
-            List<AssetSummary> visible=new ArrayList<>();for(var asset:filteredGallery())if(entries.stream().noneMatch(entry->entry.asset().assetId().equals(asset.assetId())&&(entry.pending()||entry.state().equals("executing")||(entry.state().equals("recycled")&&entry.asset().revision()>=asset.revision()))))visible.add(asset);
-            adapter.setItems(visible,recentPhotoIds);updateSelection();updateGalleryEmptyState();if(organizerPage!=null&&organizerPage.isOpen()){organizerPage.setSyncFailure(organizerSyncFailure);organizerPage.refresh();}
+        long request=++organizerRefresh,session=connectionState.session();
+        var model=projection;var prior=galleryVisibility;var recent=recentPhotoIds;
+        organizerIo.execute(()->{
+            var visibility=organizer.visibility(scope);
+            boolean changed=prior==null||!visibility.pending().equals(prior.pending())||!visibility.recycled().equals(prior.recycled());
+            var prepared=changed&&model!=null?GalleryAdapter.prepare(model.visible(visibility),recent):null;
+            main.post(()->{
+            if(isDestroyed()||request!=organizerRefresh||!connectionState.isCurrent(session)||!scope.equals(app.nikkisync.mobile.storage.OrganizerStore.scope(pairedServer)))return;
+            organizerWorkPending=visibility.workPending();
+            if(recentDeletedButton!=null){recentDeletedButton.setEnabled(visibility.hasEntries());recentDeletedButton.setText("最近删除");}
+            galleryVisibility=visibility;
+            if(prepared!=null&&model==projection&&recent==recentPhotoIds){
+                adapter.show(prepared,galleryList);
+                updateSelection();updateGalleryEmptyState();
+            }
+            if(organizerPage!=null&&organizerPage.isOpen()){organizerPage.setSyncFailure(organizerSyncFailure);organizerPage.refresh();}
         });});
     }
     private void queueDeletion(List<AssetSummary> selection){
         if(organizer==null||pairedServer==null||selection.isEmpty())return;
         List<AssetSummary> chosen=List.copyOf(selection);PairedServer owner=pairedServer;String scope=app.nikkisync.mobile.storage.OrganizerStore.scope(owner);
         app.nikkisync.mobile.privacy.PrivacyUi.confirm(this,navigation,"加入最近删除","将 "+chosen.size()+" 张照片加入待删除清单。现在不会删除电脑或手机照片；可在已保存 → 最近删除中取消。重连后仍须电脑确认，才会移入回收站。","加入待删除",()->organizerIo.execute(()->{
-            try{organizer.enqueue(scope,chosen);imageLoader.pinForOrganizerAsync(owner,chosen);main.post(()->{adapter.clearSelection();refreshOrganizer();syncOrganizer();toast("已记录，可在已保存 → 最近删除中取消");});}
+            try{organizer.enqueue(scope,chosen);imageLoader.pinForOrganizerAsync(owner,chosen);main.post(()->{exitPicking();refreshOrganizer();syncOrganizer();toast("已记录，可在已保存 → 最近删除中取消");});}
             catch(Exception error){main.post(()->toast("无法记录："+message(error)));}
         }));
     }
@@ -2139,8 +2277,11 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
     }
 
     private void connect(PairedServer server, String message) {
+        dismissConnectionAdvice();
         inspirationEpoch.incrementAndGet();lastInspirationAttempt=0;
         long session = connectionState.beginSession();
+        libraryRefresh=new LibraryRefresh();
+        sessionSnapshot=null;
         libraryLoadedForSession=false;libraryLoading=false;connectionFailure=null;organizerSyncFailure=null;
         android.util.Log.i("NikkiSync-Connection","Starting paired connection session");
         String previousScope=app.nikkisync.mobile.storage.OrganizerStore.scope(pairedServer);
@@ -2148,7 +2289,12 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         recentPhotoIds = recentPhotoBatchStore == null ? Set.of() : recentPhotoBatchStore.load(app.nikkisync.mobile.storage.OrganizerStore.scope(server));
         refreshViewerConnections();
         adapter.setOfflineServer(server);
-        if(!previousScope.equals(app.nikkisync.mobile.storage.OrganizerStore.scope(server))){assets.clear();adapter.setItems(List.of());organizerPage=null;}
+        if(!previousScope.equals(app.nikkisync.mobile.storage.OrganizerStore.scope(server))){
+            if(imageLoader!=null)imageLoader.visiblePhotos(server,List.of());
+            assets=List.of();projection=null;galleryVisibility=null;thumbnailPlan=null;
+            adapter.setItems(List.of());organizerPage=null;
+            cacheCaption="";countLabel.setText("尚未同步");exitPicking();
+        }
         setStatus(message); realtimeStop();
         if (activeTab == TAB_MY) refreshMyPage();
         try {
@@ -2182,52 +2328,96 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         loadLibrary(message,false);
     }
     private void loadLibrary(String message,boolean force) {
+        loadLibrary(message,force,null);
+    }
+    private void loadLibrary(String message,boolean force,Changes pending) {
         if(libraryLoading)return;
         long session = connectionState.session();
         NikkiSyncClient current = client;
         if (current == null) { if (pairedServer == null) startPairScanner(); return; }
+        libraryRefresh.beginSnapshot();
+        var warm=pending==null?null:sessionSnapshot;
+        var previousModel=warm!=null&&assets==warm.items()?projection:null;
+        var filter=galleryFilter();var atStart=galleryVisibility;var priorRecent=recentPhotoIds;
         libraryLoading=true;setBusy(true); setStatus(message);
         io.execute(() -> {
             try {
-                var snapshot=app.nikkisync.mobile.net.LibraryPager.read(current::assets,()->connectionState.isCurrent(session),count->main.post(()->{
+                String scope=app.nikkisync.mobile.storage.OrganizerStore.scope(current.server());
+                var local=force||organizer==null?null:warm!=null?warm:organizer.snapshot(scope);
+                var snapshot=LibraryPager.read(current::assets,()->connectionState.isCurrent(session),count->main.post(()->{
                     if(connectionState.isCurrent(session)&&libraryLoading&&countLabel!=null)countLabel.setText("已读取 "+count+" 张…");
-                }),force||organizer==null?null:organizer.snapshot(app.nikkisync.mobile.storage.OrganizerStore.scope(current.server())));
+                }),local,after->current.changes(after,()->connectionState.isCurrent(session)),current::changedAssets,pending);
                 List<AssetSummary> next=snapshot.items();
                 if(next.isEmpty())imageLoader.offlineSnapshot(0,0);
                 if(!connectionState.isCurrent(session))throw new java.util.concurrent.CancellationException();
                 Set<String> updatedRecent = null;
+                if(snapshot.fromSnapshot()&&local!=null&&snapshot.baselineRevision()>local.revision()){
+                    if(!organizer.advanceSnapshotRevision(scope,local.revision(),snapshot.baselineRevision()))
+                        throw new IllegalStateException("本地图库已更改，请重新同步");
+                }
                 if(organizer!=null&&!snapshot.fromSnapshot()){
-                    String scope=app.nikkisync.mobile.storage.OrganizerStore.scope(current.server());var previous=organizer.libraryIds(scope);
-                    boolean hasBaseline=!previous.isEmpty()||organizer.snapshot(scope)!=null;
-                    try{if(savedSourceStore!=null&&savedPhotoStore!=null){java.util.Set<String> savedIds=new java.util.HashSet<>();for(var record:savedPhotoStore.load())savedIds.add(record.assetId());if(editedVariantStore!=null)for(var variant:editedVariantStore.loadAll())savedIds.add(variant.assetId());List<AssetSummary> savedSources=new ArrayList<>(organizer.libraryForIds(scope,savedIds));for(AssetSummary asset:next)if(savedIds.contains(asset.assetId()))savedSources.add(asset);savedSourceStore.putAll(savedSources);}}catch(Exception ignored){}
-                    imageLoader.reconcileLibraryIds(current.server(),previous,next);
+                    var previous=snapshot.patch()==null?organizer.libraryIds(scope):List.<String>of();
+                    boolean hasBaseline=local!=null||!previous.isEmpty()||organizer.snapshot(scope)!=null;
+                    try{
+                        if(savedSourceStore!=null&&savedPhotoStore!=null){
+                            java.util.Set<String> savedIds=new java.util.HashSet<>();
+                            for(var record:savedPhotoStore.load())savedIds.add(record.assetId());
+                            if(editedVariantStore!=null)for(var variant:editedVariantStore.loadAll())savedIds.add(variant.assetId());
+                            if(!savedIds.isEmpty()){
+                                // Preserve old descriptors for deleted rows. Only edited live rows can supersede them.
+                                var sources=new ArrayList<>(organizer.libraryForIds(scope,savedIds));
+                                var candidates=snapshot.patch()==null?next:snapshot.patch().live().values();
+                                for(var asset:candidates)if(savedIds.contains(asset.assetId()))sources.add(asset);
+                                savedSourceStore.putAll(sources);
+                            }
+                        }
+                    }catch(Exception ignored){}
                     if(!connectionState.isCurrent(session))throw new java.util.concurrent.CancellationException();
-                    if(recentPhotoBatchStore!=null)updatedRecent=recentPhotoBatchStore.reconcile(scope,previous,hasBaseline,next);
-                    organizer.remember(scope,next,snapshot.baselineRevision());
+                    if(snapshot.patch()!=null){
+                        if(!organizer.applyPatch(scope,snapshot.patch())){
+                            main.post(()->{
+                                if(!connectionState.isCurrent(session))return;
+                                libraryLoading=false;
+                                loadLibrary("正在重新核对图库…",true);
+                            });
+                            return;
+                        }
+                    }else organizer.remember(scope,next,snapshot.baselineRevision());
+                    if(snapshot.patch()!=null){
+                        imageLoader.reconcilePatch(current.server(),local.items(),snapshot.patch());
+                        if(recentPhotoBatchStore!=null)updatedRecent=recentPhotoBatchStore.reconcilePatch(scope,snapshot.patch());
+                    }else{
+                        imageLoader.reconcileLibraryIds(current.server(),previous,next);
+                        if(recentPhotoBatchStore!=null)updatedRecent=recentPhotoBatchStore.reconcile(scope,previous,hasBaseline,next);
+                    }
                 }
                 if(!connectionState.isCurrent(session))throw new java.util.concurrent.CancellationException();
                 Set<String> finalRecent=updatedRecent;
+                var frame=prepareGallery(next,filter,previousModel,snapshot.patch(),
+                        organizer==null?null:organizer.visibility(scope),finalRecent==null?priorRecent:finalRecent);
                 long finalRevision = snapshot.baselineRevision();
                 main.post(() -> {
                     if (!connectionState.isCurrent(session)) return;
                     libraryLoading=false;libraryLoadedForSession=true;connectionFailure=null;
+                    sessionSnapshot=new LibraryPager.Snapshot(next,finalRevision);
                     serverStore.updateRevision(finalRevision);
                     if (pairedServer != null) pairedServer = pairedServer.withRevision(finalRevision);
                     if(finalRecent!=null)recentPhotoIds=finalRecent;
-                    assets.clear(); assets.addAll(next); renderGallery(); updateGalleryCacheCount();
+                    showGallery(frame,atStart);updateGalleryCacheCount();
                     connectionState.httpResult(session, true);
                     setBusy(false); renderConnectionStatus(); updateSelection(); updateGalleryEmptyState();
                     if(activeTab==TAB_SAVED)refreshSavedPhotos(true);
-                    maybeWarmOfflineCache();
-                    refreshOrganizer();syncOrganizer();
+                    syncOrganizer();
                     syncInspirations(true);
                     refreshKnownEndpoints(current,session);
-                    if(snapshot.fromSnapshot()||snapshot.latestRevision()>finalRevision)main.post(()->{if(connectionState.isCurrent(session))syncChanges();});
+                    if(snapshot.fromSnapshot()||snapshot.latestRevision()>finalRevision||libraryRefresh.needsCheck(finalRevision))
+                        main.post(()->{if(connectionState.isCurrent(session))syncChanges();});
                 });
             } catch (Exception error) {
                 main.post(() -> {
                     if (!connectionState.isCurrent(session)) return;
-                    libraryLoading=false;connectionFailure=app.nikkisync.mobile.net.ConnectionFailure.from(error);
+                    libraryLoading=false;libraryLoadedForSession=false;sessionSnapshot=null;
+                    connectionFailure=app.nikkisync.mobile.net.ConnectionFailure.from(error);
                     SupportDiagnostics.recordLibraryFailure(this,connectionFailure);
                     loadOfflineLibrary(current.server(),session);
                     android.util.Log.w("NikkiSync-Connection","Library unavailable: "+connectionFailure+" / "+error.getClass().getSimpleName());
@@ -2243,7 +2433,10 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
             JSONObject event = new JSONObject(json);
             long revision = event.optLong("revision", event.optLong("libraryRevision", 0));
             PairedServer server = serverStore.load();
-            if (server != null && revision > server.lastRevision()) syncChanges();
+            if (server != null && revision > server.lastRevision()) {
+                libraryRefresh.observe(revision);
+                syncChanges();
+            }
         } catch (Exception ignored) {}
     }
 
@@ -2279,6 +2472,38 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         });
     }
 
+    private void dismissConnectionAdvice(){
+        var old=connectionAdvice;
+        connectionAdvice=null;
+        if(old!=null)old.dismiss();
+    }
+
+    private void updateConnectionAdvice(){
+        // A resume or endpoint change can start a new transport session for the same PC.
+        String scope=app.nikkisync.mobile.storage.OrganizerStore.scope(pairedServer);
+        if(!scope.equals(adviceScope)){
+            dismissConnectionAdvice();
+            adviceScope=scope;
+            offlineAdviceShown=pairingAdviceShown=false;
+        }
+        if(connectionState.isReachable()||pairedServer==null||connectionFailure==null
+                ||!connectionForeground||isFinishing()||isDestroyed()){
+            dismissConnectionAdvice();
+            return;
+        }
+        boolean pairing=connectionFailure.requiresPairing();
+        if(pairing?pairingAdviceShown:offlineAdviceShown)return;
+        dismissConnectionAdvice();
+        var dialog=AdviceDialog.show(this,"电脑连接失败",
+                TroubleshootingAdvice.connection(true,false,connectionFailure,canDiscoverNearby()),
+                "知道了",null,"打开自查",this::showTroubleshooting);
+        if(dialog==null)return;
+        connectionAdvice=dialog;
+        offlineAdviceShown=true;
+        if(pairing)pairingAdviceShown=true;
+        dialog.setOnDismissListener(ignored->{if(connectionAdvice==dialog)connectionAdvice=null;});
+    }
+
     private void renderConnectionStatus() {
         if(imageLoader!=null)imageLoader.setNetworkAvailable(connectionState.isReachable());
         refreshViewerConnections();
@@ -2293,14 +2518,7 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
             status.setOnClickListener(needsHelp?v->showTroubleshooting():null);
             status.setContentDescription(needsHelp?status.getText()+"。点按查看连接自查":status.getText());
         }
-        if(connectionState.isReachable())connectionAdviceShownForSession=-1;
-        else if(connectionFailure!=null&&pairedServer!=null&&connectionForeground&&!isFinishing()&&!isDestroyed()
-                &&connectionAdviceShownForSession!=connectionState.session()){
-            connectionAdviceShownForSession=connectionState.session();
-            AdviceDialog.show(this,"电脑连接失败",
-                    TroubleshootingAdvice.connection(true,false,connectionFailure,canDiscoverNearby()),
-                    "知道了",null,"打开自查",this::showTroubleshooting);
-        }
+        updateConnectionAdvice();
         if (activeTab == TAB_MY) refreshMyPage();
         refreshSettingsPage();
         refreshTroubleshooting();
@@ -2378,21 +2596,44 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         // heartbeat also checks the small change feed, but never queues behind an
         // in-progress full snapshot or adds another concurrent feed request.
         if(libraryLoading)return;
-        if (!syncing.compareAndSet(false, true)) return;
         long session = connectionState.session();
         NikkiSyncClient current = client; PairedServer server = serverStore.load();
-        if (current == null || server == null) { syncing.set(false); return; }
+        if (current == null || server == null || !libraryRefresh.beginFeed()) return;
         io.execute(() -> {
             try {
-                Changes changes = current.changes(server.lastRevision());
+                long after=server.lastRevision();
+                Changes changes = current.changes(after,()->connectionState.isCurrent(session));
+                long through=changes.libraryRevision();
+                boolean reload=changes.fullResyncRequired()||!changes.items().isEmpty()||through<after;
+                if(!reload&&through>after&&organizer!=null)
+                    reload=!organizer.advanceSnapshotRevision(app.nikkisync.mobile.storage.OrganizerStore.scope(server),after,through);
+                boolean needsSnapshot=reload;
                 main.post(() -> {
                     if (!connectionState.isCurrent(session)) return;
-                    if (changes.fullResyncRequired() || !changes.items().isEmpty()) loadLibrary("发现新照片 · 正在同步…");
-                    else serverStore.updateRevision(changes.libraryRevision());
+                    libraryRefresh.finishFeed();
+                    PairedServer active=serverStore.load();
+                    if(libraryLoading||active==null||active.lastRevision()!=after)return;
+                    if(needsSnapshot){
+                        boolean canMerge=sessionSnapshot!=null&&sessionSnapshot.revision()==after&&through>after
+                            &&!changes.fullResyncRequired()&&!changes.items().isEmpty();
+                        loadLibrary("图库有变化 · 正在同步…",!canMerge,canMerge?changes:null);
+                        return;
+                    }
+                    if(through>after){
+                        if(sessionSnapshot!=null&&sessionSnapshot.revision()==after)
+                            sessionSnapshot=new LibraryPager.Snapshot(sessionSnapshot.items(),through);
+                        serverStore.updateRevision(through);
+                        if(pairedServer!=null)pairedServer=pairedServer.withRevision(through);
+                    }
+                    if(libraryRefresh.needsCheck(through))syncChanges();
                 });
             } catch (Exception error) {
-                main.post(()->{if(connectionState.isCurrent(session))probeConnection(session);});
-            } finally { syncing.set(false); }
+                main.post(()->{
+                    if(!connectionState.isCurrent(session))return;
+                    libraryRefresh.finishFeed();
+                    probeConnection(session);
+                });
+            }
         });
     }
 
@@ -2527,6 +2768,7 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
                 suspendedViewers.forEach(viewer -> viewer.setLiveExportInProgress(false));
                 setBusy(false); saveButton.setEnabled(true);
                 applyCompletedSaves(completed, rotationsSnapshot, clearSelection);
+                if(clearSelection&&adapter.selectedCount()==0)adapter.clearSelection();
                 updateSelection();
                 refreshSavedPhotos();
                 boolean videos=selected.stream().anyMatch(AssetSummary::isVideo);
@@ -2570,6 +2812,7 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
     }
 
     private void showViewer(AssetSummary asset,PhotoViewerPage dialog,List<AssetSummary> context,View sourceScope) {
+        if(imageLoader!=null&&pairedServer!=null)imageLoader.viewedPhoto(pairedServer,asset);
         final String viewerScope=app.nikkisync.mobile.storage.OrganizerStore.scope(pairedServer);
         java.util.function.BooleanSupplier viewerOnline=()->connectionState.isReachable()
                 &&viewerScope.equals(app.nikkisync.mobile.storage.OrganizerStore.scope(pairedServer));
@@ -2578,7 +2821,6 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         dialog.preparePhoto(findThumbnail(sourceScope,asset.assetId()+":"));
         int index=0;for(int i=0;i<context.size();i++)if(context.get(i).assetId().equals(asset.assetId())){index=i;break;}
         final int position=index;
-        dialog.setPaging(index>0,index+1<context.size(),direction->showViewer(context.get(position+direction),dialog,context,sourceScope));
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -2764,13 +3006,24 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
             }
         };
         viewerConnections.put(dialog,refreshConnection);
+        refreshConnection.run();
+        ImageView previous=position>0?preloadRemotePhoto(context.get(position-1)):null;
+        ImageView next=position+1<context.size()?preloadRemotePhoto(context.get(position+1)):null;
+        Runnable releaseImages=()->{
+            imageLoader.cancelPhoto(image);
+            imageLoader.cancelPhoto(previous);
+            imageLoader.cancelPhoto(next);
+        };
+        dialog.setPaging(previous!=null,next!=null,direction->{
+            releaseImages.run();
+            showViewer(context.get(position+direction),dialog,context,sourceScope);
+        });
         dialog.setOnDismissListener(()->{
+            releaseImages.run();
             if(viewerConnections.get(dialog)==refreshConnection)viewerConnections.remove(dialog);
             cancelShareCardFrom(shareCard);
         });
-        refreshConnection.run();
-        dialog.setAdjacentPhotos(position>0?preloadRemotePhoto(context.get(position-1)):null,
-                position+1<context.size()?preloadRemotePhoto(context.get(position+1)):null);
+        dialog.setAdjacentPhotos(previous,next);
         dialog.show();
     }
 
@@ -2803,7 +3056,10 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         if(!pixels.isEmpty()||!size.isEmpty())target.addView(text("图片大小："+pixels+(pixels.isEmpty()||size.isEmpty()?"":" · ")+size,13,false,ink));
     }
     private ImageView preloadRemotePhoto(AssetSummary asset){
-        ImageView photo=new ImageView(this);photo.setRotation(rotationByAssetId.getOrDefault(asset.assetId(),0));loadViewerPhoto(asset,photo,connectionState.isReachable());return photo;
+        ImageView photo=new ImageView(this);photo.setRotation(rotationByAssetId.getOrDefault(asset.assetId(),0));
+        if(connectionState.isReachable()&&client!=null)imageLoader.loadAdjacent(client,asset,photo);
+        else loadViewerPhoto(asset,photo,false);
+        return photo;
     }
     private void preloadSavedNeighbors(PhotoViewerPage dialog,String uri,List<SavedPhotoGroups.Member> context){
         int index=-1;for(int i=0;i<context.size();i++)if(context.get(i).uri().equals(uri)){index=i;break;}
@@ -2964,12 +3220,97 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
         };
     }
 
+    private boolean galleryFilterActive(){
+        return galleryType!=0||gallerySort!=0||galleryUid!=null||galleryFolder!=null||galleryVersion!=null;
+    }
+
+    private void exitPicking(){
+        galleryDragSelection.finish();
+        adapter.clearSelection();
+        updateSelection();
+    }
+
     private void updateSelection() {
-        if (selectionBar == null || adapter == null) return;
-        if(homeTabs!=null)homeTabs.setSelectionActive(activeTab==TAB_GALLERY&&adapter.hasSelection());
-        int count = adapter.selectedCount();
-        selectionBar.setVisibility(activeTab == TAB_GALLERY && count > 0 ? View.VISIBLE : View.GONE);
-        selectionLabel.setText("已选择 " + count + " 张"); saveButton.setText("保存原图");
+        if(selectionBar==null||adapter==null)return;
+        boolean gallery=activeTab==TAB_GALLERY;
+        boolean selecting=gallery&&adapter.isPicking();
+        int count=adapter.selectedCount();
+        homeTabs.setSelectionActive(selecting);
+        leaveSelection.setEnabled(selecting);
+        navigation.setPhotoReturnTarget(selecting?selectModeButton:null);
+        selectionBar.setVisibility(selecting?View.VISIBLE:View.GONE);
+        navigationDock.setVisibility(selecting?View.GONE:View.VISIBLE);
+        gallerySearchActions.setVisibility(gallery&&!selecting?View.VISIBLE:View.GONE);
+        selectionActions.setVisibility(selecting?View.VISIBLE:View.GONE);
+        pairButton.setVisibility(gallery&&!selecting?View.VISIBLE:View.GONE);
+        selectModeButton.setVisibility(gallery&&(selecting||adapter.visibleCount()>0)?View.VISIBLE:View.GONE);
+        selectModeButton.setText(selecting?"取消":"选择");
+        selectionLabel.setVisibility(selecting?View.VISIBLE:View.GONE);
+        status.setVisibility(selecting?View.GONE:View.VISIBLE);
+        if(gallery){
+            titleLabel.setText(selecting?"已选 "+count+" 张":"暖暖相册");
+            if((titleLabel.getCompoundDrawablesRelative()[2]!=null)==selecting)
+                titleLabel.setCompoundDrawablesRelativeWithIntrinsicBounds(0,0,selecting?0:R.drawable.gallery_shine,0);
+        }else titleLabel.setCompoundDrawablesRelativeWithIntrinsicBounds(0,0,0,0);
+        if(selecting){
+            selectionScope.setText((galleryFilterActive()?"筛选结果":"当前图库")+" · "+adapter.visibleCount()+" 项");
+            clearPicks.setEnabled(count>0);
+            deleteSelected.setEnabled(count>0);
+            saveButton.setEnabled(count>0&&photoSaveProgress==null);
+            for(Button button:new Button[]{saveButton,deleteSelected,clearPicks})
+                button.setAlpha(button.isEnabled()?1f:.48f);
+        }
+        updateGalleryCaption();
+    }
+
+    private void updateGalleryCaption(){
+        if(status==null)return;
+        String label=connectionCaption;
+        if(activeTab==TAB_GALLERY&&!cacheCaption.isEmpty()){
+            if(connectionCaption.equals("已连接 · 实时同步中"))
+                label="已连接 · "+cacheCaption;
+            else if(connectionCaption.startsWith("离线整理"))
+                label="离线整理 · "+cacheCaption;
+        }
+        if(!android.text.TextUtils.equals(status.getText(),label))status.setText(label);
+    }
+
+    private Button galleryAction(String name,int icon){
+        Button action=button(name);
+        action.setBackground(null);
+        action.setTextSize(14);
+        action.setTextColor(getColor(R.color.primary_foreground));
+        action.setMinHeight(dp(48));action.setMinimumHeight(dp(48));
+        action.setMinWidth(dp(48));action.setMinimumWidth(dp(48));
+        action.setPadding(dp(11),0,dp(11),0);
+        action.setCompoundDrawablePadding(dp(6));
+        if(icon!=0)action.setCompoundDrawablesRelativeWithIntrinsicBounds(icon,0,0,0);
+        return action;
+    }
+
+    private void showComputerActions(){
+        if(navigation.hasOverlay()||galleryMeta.getParent()!=null)return;
+        LinearLayout actions=new LinearLayout(this);
+        actions.setOrientation(LinearLayout.VERTICAL);
+        actions.addView(text(connectionCaption,14,false,getColor(R.color.text_primary)));
+        actions.addView(galleryMeta);
+        ScrollView scroll=new ScrollView(this);scroll.addView(actions);
+        Button cancel=galleryAction("取消",0);
+        var sheet=new app.nikkisync.mobile.ui.chrome.ChromeSheetLayout(this,
+                text("电脑连接",21,true,getColor(R.color.text_primary)),scroll,cancel).wrapContentForm();
+        addComputerAction(actions,"刷新图库",()->loadLibrary("正在刷新图库…",true),sheet);
+        addComputerAction(actions,"连接自查",this::showTroubleshooting,sheet);
+        addComputerAction(actions,"扫码配对电脑",this::startPairScanner,sheet);
+        cancel.setOnClickListener(v->navigation.dismiss(sheet));
+        navigation.showSheet(sheet,()->actions.removeView(galleryMeta));
+    }
+
+    private void addComputerAction(LinearLayout actions,String label,Runnable action,View sheet){
+        Button item=galleryAction(label,0);
+        item.setBackground(roundRect(0xEBFFFCFA,16));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.topMargin=dp(9);
+        actions.addView(item,lp);
+        item.setOnClickListener(v->{item.setEnabled(false);navigation.dismiss(sheet);action.run();});
     }
 
     private void requestNearbyAndDiscover() {
@@ -3009,7 +3350,7 @@ public final class MainActivity extends ComponentActivity implements NsdDiscover
 
     private void realtimeStop() { if (realtime != null) realtime.stop(); realtime = null; }
     private void setBusy(boolean busy) { progress.setVisibility(busy ? View.VISIBLE : View.GONE); }
-    private void setStatus(String value) { status.setText(value); }
+    private void setStatus(String value) { connectionCaption=value;updateGalleryCaption(); }
     private void updatePairButton() { pairButton.setText(pairedServer == null ? "配对" : "电脑"); }
     private void toast(String value) { Toast.makeText(this, value, Toast.LENGTH_LONG).show(); }
     private static String message(Throwable error) { return error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage(); }

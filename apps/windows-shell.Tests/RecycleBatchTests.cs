@@ -30,4 +30,21 @@ public sealed class RecycleBatchTests
         Assert.False(RecycleOnly.ValidBatch([new(@"C:\fixture.jpeg","bad",1)]));
         Assert.False(RecycleOnly.ValidBatch([]));
     }
+    [Fact] public void InvalidatedLeaseVetoesCompanionsBeforeTheShellIsInvoked()
+    {
+        string dir=Path.Combine(Path.GetTempPath(),"momo-preflight-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);
+        try
+        {
+            string file=Path.Combine(dir,"part.jpeg");File.WriteAllText(file,"original");
+            string hash=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file))).ToLowerInvariant();
+            using var lease=RecycleOnly.OpenVerified(file,hash,8);
+            Assert.NotNull(lease);
+            Assert.True(RecycleOnly.CanSubmitBatch([lease],0));
+            Assert.False(RecycleOnly.CanSubmitBatch([lease],1));
+            Assert.False(RecycleOnly.CanSubmitBatch([],0));
+            File.Move(file,file+".moved");
+            Assert.False(RecycleOnly.CanSubmitBatch([lease],0));
+        }
+        finally{Directory.Delete(dir,true);}
+    }
 }

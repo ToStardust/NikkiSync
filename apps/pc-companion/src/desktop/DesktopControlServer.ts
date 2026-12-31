@@ -107,7 +107,7 @@ export function createDesktopControlServer(config: DesktopControlServerConfig): 
             response.writeHead(200,{'content-type':/\.png$/i.test(file.path)?'image/png':/\.webp$/i.test(file.path)?'image/webp':'image/jpeg','content-length':file.size,'cache-control':'no-store','x-content-type-options':'nosniff'});
             const stream=createReadStream(file.path);stream.on('error',()=>response.destroy());response.on('close',()=>stream.destroy());stream.pipe(response);return
           }
-          if(request.method==='GET'&&requestUrl.pathname==='/api/organizer'){json(response,200,{items:config.deletions.list()});return}
+          if(request.method==='GET'&&requestUrl.pathname==='/api/organizer'){json(response,200,{items:config.deletions.desktopList()});return}
           const bulk=requestUrl.pathname==='/api/organizer/approve-many',dismiss=requestUrl.pathname==='/api/organizer/dismiss'
           if(request.method!=='POST'||(!bulk&&!dismiss&&requestUrl.pathname!=='/api/organizer/decide')||!request.headers['content-type']?.startsWith('application/json')){json(response,400,{error:'bad_request'});return}
           const chunks:Buffer[]=[];let size=0
@@ -228,7 +228,6 @@ export function createDesktopControlServer(config: DesktopControlServerConfig): 
         json(response, 404, { error: 'not_found' }); return
       } catch { if (!response.headersSent) json(response, 500, { error: 'unavailable' }); else response.destroy(); return }
     }
-    const status = config.getStatus()
     if(request.method==='GET'&&requestUrl.pathname.startsWith('/legal/')){
       const text=config.legalDocuments?.[requestUrl.pathname.slice(7)]
       if(!text){json(response,404,{error:'not_found'});return}
@@ -242,15 +241,27 @@ export function createDesktopControlServer(config: DesktopControlServerConfig): 
     if(requestUrl.pathname==='/brand.png' && request.method==='GET' && config.brandImage){
       response.writeHead(200,{'content-type':'image/png','cache-control':'no-store','x-content-type-options':'nosniff'});response.end(config.brandImage);return
     }
+    let status: DesktopStatus
+    try { status = config.getStatus() }
+    catch { json(response,503,{error:'unavailable'});return }
     if (requestUrl.pathname === '/api/status' && request.method === 'GET') {
       response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); response.end(JSON.stringify(status)); return
     }
     if (requestUrl.pathname === '/api/pairing' && request.method === 'POST') {
-      const qrSvg = await config.qrSvg(config.createPairingUri())
-      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); response.end(JSON.stringify({ ...status, qrSvg })); return
+      if(status.lanAvailable===false){json(response,503,{error:'no_lan'});return}
+      let qrSvg: string
+      try { qrSvg = await config.qrSvg(config.createPairingUri()) }
+      catch { json(response,503,{error:'unavailable'});return }
+      // Local self-check fields belong only on /api/status. Keep the existing pairing response shape.
+      const {service,host,port,assets,pairedDevices,firstRun,miniProgramPort,miniProgramTcpConnections}=status
+      json(response,200,{service,host,port,miniProgramPort,miniProgramTcpConnections,assets,pairedDevices,firstRun,qrSvg});return
     }
     if (requestUrl.pathname === '/' && request.method === 'GET') {
-      const qrSvg = status.firstRun ? await config.qrSvg(config.createPairingUri()) : undefined
+      let qrSvg: string | undefined
+      if(status.firstRun && status.lanAvailable!==false){
+        try { qrSvg = await config.qrSvg(config.createPairingUri()) }
+        catch { /* Network changed between status and QR creation. Keep the manual retry available. */ }
+      }
       const page = renderDesktopPage(status, { ...(qrSvg ? { qrSvg } : {}), ...(remote || config.wechatGallery ? { remoteToken: desktopToken } : {}), ...((config.metadataPrivacy||config.scanDirectories||config.deletions||config.accounts||config.inspirations)?{desktopToken}:{}), ...(config.metadataPrivacy?{metadataPrivacy:true}:{}), wechat: Boolean(config.wechatGallery), branded: Boolean(config.brandImage) })
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-frame-options': 'DENY' }); response.end(page); return
     }

@@ -13,6 +13,40 @@ import org.robolectric.annotation.Config;
 import static org.junit.Assert.*;
 @RunWith(RobolectricTestRunner.class) @Config(sdk=35)
 public class GalleryScopeIntegrationTest {
+    @Test public void rapidScrollRecordsOnlyTheSettledScreen()throws Exception{
+        MainActivity activity=Robolectric.buildActivity(MainActivity.class).get();call(activity,"buildUi");
+        var loader=new ImageLoader(activity);
+        try{
+            var server=new app.nikkisync.mobile.model.Models.PairedServer("local","Test","invalid.local",28080,"cert","","",0);
+            set(activity,"imageLoader",loader);set(activity,"pairedServer",server);set(activity,"connectionForeground",true);
+            var grid=(androidx.recyclerview.widget.RecyclerView)get(activity,"galleryList");
+            var adapter=(GalleryAdapter)get(activity,"adapter");
+            var rows=new ArrayList<AssetSummary>();
+            for(int i=0;i<200;i++)rows.add(photo("pic"+i,"1001"));
+            adapter.setItems(rows);
+            var main=Shadows.shadowOf(android.os.Looper.getMainLooper());
+            var priority=get(loader,"offlinePriority");
+            var handler=(android.os.Handler)get(activity,"main");
+            var report=(Runnable)get(activity,"reportGalleryViewport");
+            grid.measure(View.MeasureSpec.makeMeasureSpec(640,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(600,View.MeasureSpec.EXACTLY));
+            grid.layout(0,0,640,600);
+            for(int i=0;i<8;i++){
+                var previous=adapter.onScreen(grid);
+                grid.scrollBy(0,450);
+                assertNotEquals("movement "+i,previous,adapter.onScreen(grid));
+                // Advance one input interval without draining the chrome animations.
+                org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(30));
+                assertTrue(handler.hasCallbacks(report));
+                assertEquals("movement "+i,List.of(),get(priority,"order"));
+            }
+            main.idleFor(130,java.util.concurrent.TimeUnit.MILLISECONDS);
+            assertFalse(handler.hasCallbacks(report));
+            var visible=adapter.onScreen(grid);
+            assertFalse(visible.isEmpty());
+            assertFalse(visible.contains(rows.get(0)));
+            assertEquals(visible.stream().map(AssetSummary::assetId).toList(),get(priority,"order"));
+        }finally{activity.navigationHost().close();loader.shutdown();for(String name:new String[]{"io","organizerIo","organizerNetworkIo"})((java.util.concurrent.ExecutorService)get(activity,name)).shutdownNow();}
+    }
     @Test public void galleryFiltersAndLiveCacheProgressRemainVisibleWithoutChangingLibrary()throws Exception{
         MainActivity activity=Robolectric.buildActivity(MainActivity.class).get();call(activity,"buildUi");ImageLoader loader=new ImageLoader(activity);
         try{
